@@ -1,0 +1,692 @@
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+import fs_ops
+import server
+import ui
+
+
+class MCPServerCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_dir.cleanup)
+
+        self.root_dir = Path(self.tmp_dir.name) / "shared_proj"
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        (self.root_dir / "hello.txt").write_text("line1\nline2\nline3\nhello world\n", encoding="utf-8")
+        (self.root_dir / "sub").mkdir()
+        (self.root_dir / "sub" / "nested.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        (self.root_dir / "bin.dat").write_bytes(b"\x00\x01\x02\x03binary")
+        (self.root_dir / ".env").write_text("API_KEY=supersecret\n", encoding="utf-8")
+        (self.root_dir / ".env.example").write_text("API_KEY=changeme\n", encoding="utf-8")
+        (self.root_dir / "server.key").write_text("PRIVATE KEY\n", encoding="utf-8")
+        (self.root_dir / ".gitignore").write_text("ignored.log\nignored_dir/\n", encoding="utf-8")
+        (self.root_dir / "ignored.log").write_text("noise log\n", encoding="utf-8")
+        (self.root_dir / "ignored_dir").mkdir()
+        (self.root_dir / "ignored_dir" / "secret_cache.txt").write_text("cached\n", encoding="utf-8")
+
+        self.orig_bridge = server.agent_bridge
+        server.agent_bridge = fs_ops.AgentBridge(Path(self.tmp_dir.name) / "bridge")
+        server.mount_manager.clear()
+
+        with server.state_lock:
+            server.state["root"] = self.root_dir
+            server.state["writable"] = False
+            server.state["paused"] = False
+            server.state["block_secrets"] = True
+            server.state["respect_gitignore"] = True
+            server.state["bridge_enabled"] = True
+
+        server.change_history.clear()
+        self.secret_path = "/mcp/test-fixed-token-123"
+        self.app, _ = server.build_http_app(server.mcp, self.secret_path)
+
+    def tearDown(self):
+        server.agent_bridge = self.orig_bridge
+        server.mount_manager.clear()
+        with server.state_lock:
+            server.state["root"] = None
+            server.state["paused"] = False
+            server.state["writable"] = False
+            server.state["block_secrets"] = True
+            server.state["respect_gitignore"] = True
+            server.state["bridge_enabled"] = True
+        server.change_history.clear()
+
+    def _rpc(self, client: TestClient, method: str, params: dict | None = None, req_id: int = 1, **kwargs):
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return client.post(self.secret_path, json=payload, **kwargs)
+
+    def _call_tool(self, client: TestClient, name: str, arguments: dict) -> str:
+        r = self._rpc(
+            client,
+            "tools/call",
+            {"name": name, "arguments": arguments},
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["result"]["content"][0]["text"]
+
+    def test_origins_and_cors_headers(self):
+        origins = [
+            "https://chatgpt.com",
+            "https://claude.ai",
+            "https://gemini.google.com",
+        ]
+        with TestClient(self.app) as client:
+            for origin in origins:
+                resp = self._rpc(
+                    client,
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "web-ai", "version": "2.0"},
+                    },
+                    headers={
+                        "Origin": origin,
+                        "Accept": "application/json, text/event-stream",
+                    },
+                )
+                self.assertEqual(resp.status_code, 200, f"Failed for {origin}: {resp.text}")
+                self.assertEqual(resp.headers.get("access-control-allow-origin"), origin)
+                self.assertIn("POST", resp.headers.get("access-control-allow-methods", ""))
+
+    def test_options_preflight(self):
+        with TestClient(self.app) as client:
+            resp = client.options(
+                self.secret_path,
+                headers={
+                    "Origin": "https://chatgpt.com",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type, accept",
+                },
+            )
+            self.assertEqual(resp.status_code, 204)
+            self.assertEqual(resp.headers.get("access-control-allow-origin"), "https://chatgpt.com")
+            self.assertIn("POST", resp.headers.get("access-control-allow-methods", ""))
+            self.assertEqual(resp.headers.get("access-control-allow-headers"), "content-type, accept")
+
+    def test_get_returns_405_without_hanging(self):
+        with TestClient(self.app) as client:
+            resp = client.get(self.secret_path, headers={"Accept": "text/event-stream"})
+            self.assertEqual(resp.status_code, 405)
+            self.assertIn("POST", resp.headers.get("allow", ""))
+
+    def test_non_secret_paths_return_404(self):
+        with TestClient(self.app) as client:
+            for path in ("/", "/mcp", "/.well-known/oauth-protected-resource"):
+                resp = client.get(path)
+                self.assertEqual(resp.status_code, 404, f"Expected 404 for {path}")
+
+    def test_post_without_accept_header_succeeds(self):
+        with TestClient(self.app) as client:
+            resp = client.post(
+                self.secret_path,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "minimal", "version": "2.0"},
+                    },
+                },
+                headers={"Accept": ""},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_trailing_slash_succeeds_without_redirect(self):
+        with TestClient(self.app) as client:
+            resp = client.post(
+                self.secret_path + "/",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                headers={"Accept": "application/json, text/event-stream"},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_notifications_initialized_returns_202(self):
+        with TestClient(self.app) as client:
+            resp = client.post(
+                self.secret_path,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            self.assertEqual(resp.status_code, 202, resp.text)
+
+    def test_tools_list_annotations_and_no_output_schema(self):
+        with TestClient(self.app) as client:
+            resp = self._rpc(
+                client,
+                "tools/list",
+                {},
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            tools = resp.json()["result"]["tools"]
+            by_name = {t["name"]: t for t in tools}
+
+            expected_ro = {
+                "get_workspace_info",
+                "list_files",
+                "get_directory_tree",
+                "search_files",
+                "grep_search",
+                "read_file",
+                "read_multiple_files",
+                "get_file_info",
+                "git_info",
+                "read_chat_log",
+                "bridge_read",
+                "search",
+                "fetch",
+            }
+            expected_rw = {
+                "bridge_post",
+                "write_file",
+                "edit_file",
+                "create_directory",
+                "move_path",
+                "delete_path",
+            }
+            self.assertEqual(set(by_name.keys()), expected_ro | expected_rw)
+
+            for name in expected_ro:
+                tool = by_name[name]
+                self.assertNotIn("outputSchema", tool, f"{name} should not expose outputSchema")
+                self.assertTrue(
+                    tool.get("annotations", {}).get("readOnlyHint"),
+                    f"{name} missing readOnlyHint=True: {tool.get('annotations')}",
+                )
+
+            for name in expected_rw:
+                self.assertFalse(by_name[name].get("annotations", {}).get("readOnlyHint"))
+
+    def test_tool_calls_read_search_fetch_write_and_traversal(self):
+        with TestClient(self.app) as client:
+            info = self._call_tool(client, "get_workspace_info", {})
+            self.assertIn("shared_proj", info)
+            self.assertIn("read-only", info)
+
+            listed = self._call_tool(client, "list_files", {"recursive": True})
+            self.assertIn("hello.txt", listed)
+            self.assertIn("sub/nested.py", listed)
+
+            found = self._call_tool(client, "search_files", {"pattern": "*.py"})
+            self.assertIn("sub/nested.py", found)
+
+            self.assertIn("hello world", self._call_tool(client, "read_file", {"path": "hello.txt"}))
+            self.assertIn("hello world", self._call_tool(client, "read_file", {"path": "/hello.txt"}))
+            self.assertIn("hello world", self._call_tool(client, "read_file", {"path": "shared_proj/hello.txt"}))
+            self.assertEqual(
+                self._call_tool(client, "read_file", {"path": "hello.txt", "start_line": 2, "end_line": 3}),
+                "line2\nline3\n",
+            )
+
+            self.assertTrue(self._call_tool(client, "read_file", {"path": "bin.dat"}).startswith("Error:"))
+            traversal = self._call_tool(client, "read_file", {"path": "../../etc/passwd"})
+            self.assertTrue(traversal.startswith("Error:"), traversal)
+            self.assertNotIn("UnexpectedToolError", traversal)
+
+            search_res = json.loads(self._call_tool(client, "search", {"query": "greet"}))
+            self.assertTrue(any(item["id"] == "sub/nested.py" for item in search_res["results"]))
+
+            fetch_res = json.loads(self._call_tool(client, "fetch", {"id": "sub/nested.py"}))
+            self.assertEqual(fetch_res["id"], "sub/nested.py")
+            self.assertIn("def greet", fetch_res["text"])
+
+            blocked = self._call_tool(client, "write_file", {"path": "new.txt", "content": "abc"})
+            self.assertIn("READ-ONLY", blocked)
+
+            with server.state_lock:
+                server.state["writable"] = True
+            wrote = self._call_tool(client, "write_file", {"path": "new.txt", "content": "abc"})
+            self.assertIn("Successfully wrote", wrote)
+            self.assertEqual((self.root_dir / "new.txt").read_text(encoding="utf-8"), "abc")
+
+    def test_secret_shield_blocks_sensitive_files_and_allows_templates(self):
+        with TestClient(self.app) as client:
+            for secret_name in (".env", "server.key"):
+                res = self._call_tool(client, "read_file", {"path": secret_name})
+                self.assertIn("Secret Shield", res)
+
+            # Safe template is allowed
+            tpl = self._call_tool(client, "read_file", {"path": ".env.example"})
+            self.assertIn("API_KEY=changeme", tpl)
+
+            # Hidden from listing and search
+            listed = self._call_tool(client, "list_files", {"recursive": True})
+            self.assertNotIn(".env\n", listed)
+            self.assertNotIn("server.key", listed)
+            self.assertIn(".env.example", listed)
+
+            # Disabling Secret Shield allows reading .env
+            with server.state_lock:
+                server.state["block_secrets"] = False
+            allowed = self._call_tool(client, "read_file", {"path": ".env"})
+            self.assertIn("supersecret", allowed)
+
+    def test_gitignore_filtering_and_toggle(self):
+        with TestClient(self.app) as client:
+            listed = self._call_tool(client, "list_files", {"recursive": True})
+            self.assertNotIn("ignored.log", listed)
+            self.assertNotIn("secret_cache.txt", listed)
+
+            tree = self._call_tool(client, "get_directory_tree", {})
+            self.assertNotIn("ignored.log", tree)
+            self.assertNotIn("ignored_dir", tree)
+
+            with server.state_lock:
+                server.state["respect_gitignore"] = False
+            listed_all = self._call_tool(client, "list_files", {"recursive": True})
+            self.assertIn("ignored.log", listed_all)
+            self.assertIn("secret_cache.txt", listed_all)
+
+    def test_search_files_parent_venv_and_leading_slash_regression(self):
+        # Bug 3 regression: shared root sits inside a parent folder named '.venv'
+        parent_venv = Path(self.tmp_dir.name) / ".venv" / "my_project"
+        parent_venv.mkdir(parents=True)
+        (parent_venv / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+        with server.state_lock:
+            server.state["root"] = parent_venv
+        with TestClient(self.app) as client:
+            res = self._call_tool(client, "search_files", {"pattern": "*.py"})
+            self.assertIn("app.py", res)
+            res_slash = self._call_tool(client, "search_files", {"pattern": "/**/*.py"})
+            self.assertIn("app.py", res_slash)
+
+    def test_symlink_escape_blocked(self):
+        outside = Path(self.tmp_dir.name) / "outside_secret.txt"
+        outside.write_text("top secret outside\n", encoding="utf-8")
+        link_path = self.root_dir / "escape_link.txt"
+        try:
+            os.symlink(outside, link_path)
+        except OSError:
+            self.skipTest("Symlinks not supported in this environment")
+
+        with TestClient(self.app) as client:
+            res = self._call_tool(client, "read_file", {"path": "escape_link.txt"})
+            self.assertTrue(res.startswith("Error:"), res)
+            listed = self._call_tool(client, "list_files", {"recursive": True})
+            self.assertNotIn("escape_link.txt", listed)
+            grep_res = self._call_tool(client, "grep_search", {"query": "top secret outside"})
+            self.assertNotIn("escape_link.txt", grep_res)
+
+    def test_grep_search_tree_batch_read_and_file_info(self):
+        with TestClient(self.app) as client:
+            grep_lit = self._call_tool(client, "grep_search", {"query": "greet", "file_glob": "*.py"})
+            self.assertIn("sub/nested.py:1: def greet():", grep_lit)
+
+            grep_re = self._call_tool(
+                client,
+                "grep_search",
+                {"query": r"line\d", "regex": True, "context_lines": 1},
+            )
+            self.assertIn("hello.txt:1: line1", grep_re)
+
+            bad_re = self._call_tool(client, "grep_search", {"query": "[unclosed", "regex": True})
+            self.assertTrue(bad_re.startswith("Error:"))
+
+            tree = self._call_tool(client, "get_directory_tree", {"max_depth": 2})
+            self.assertIn("├── sub/", tree)
+            self.assertIn("hello.txt", tree)
+
+            batch = self._call_tool(
+                client,
+                "read_multiple_files",
+                {"paths": ["hello.txt", "sub/nested.py", "missing.txt"]},
+            )
+            self.assertIn("=== hello.txt ===", batch)
+            self.assertIn("=== sub/nested.py ===", batch)
+            self.assertIn("Error: does not exist", batch)
+
+            meta = json.loads(self._call_tool(client, "get_file_info", {"path": "hello.txt"}))
+            self.assertEqual(meta["type"], "text")
+            self.assertEqual(meta["line_count"], 4)
+            self.assertEqual(len(meta["sha256"]), 64)
+
+    def test_edit_mkdir_move_delete_and_undo_history(self):
+        with TestClient(self.app) as client:
+            # All write tools blocked in RO mode
+            self.assertIn("READ-ONLY", self._call_tool(client, "edit_file", {
+                "path": "hello.txt", "old_text": "line2", "new_text": "LINE_TWO",
+            }))
+            self.assertIn("READ-ONLY", self._call_tool(client, "create_directory", {"path": "newdir"}))
+            self.assertIn("READ-ONLY", self._call_tool(client, "move_path", {"src": "hello.txt", "dst": "h2.txt"}))
+            self.assertIn("READ-ONLY", self._call_tool(client, "delete_path", {"path": "hello.txt"}))
+
+            with server.state_lock:
+                server.state["writable"] = True
+
+            # Edit with diff
+            edit_out = self._call_tool(client, "edit_file", {
+                "path": "hello.txt", "old_text": "line2", "new_text": "LINE_TWO",
+            })
+            self.assertIn("-line2", edit_out)
+            self.assertIn("+LINE_TWO", edit_out)
+
+            # Ambiguous edit rejected unless replace_all=True
+            self._call_tool(client, "write_file", {"path": "dup.txt", "content": "foo\nfoo\n"})
+            ambig = self._call_tool(client, "edit_file", {"path": "dup.txt", "old_text": "foo", "new_text": "bar"})
+            self.assertIn("matched 2 times", ambig)
+            self._call_tool(client, "edit_file", {
+                "path": "dup.txt", "old_text": "foo", "new_text": "bar", "replace_all": True,
+            })
+            self.assertEqual((self.root_dir / "dup.txt").read_text(encoding="utf-8"), "bar\nbar\n")
+
+            # mkdir, move, delete
+            self.assertIn("Created directory", self._call_tool(client, "create_directory", {"path": "dir_a/sub_b"}))
+            self.assertTrue((self.root_dir / "dir_a" / "sub_b").is_dir())
+
+            self.assertIn("Moved", self._call_tool(client, "move_path", {"src": "dup.txt", "dst": "dir_a/dup2.txt"}))
+            self.assertTrue((self.root_dir / "dir_a" / "dup2.txt").is_file())
+
+            self.assertIn("Deleted file", self._call_tool(client, "delete_path", {"path": "dir_a/dup2.txt"}))
+            self.assertFalse((self.root_dir / "dir_a" / "dup2.txt").exists())
+
+            # Cannot delete root
+            self.assertIn("Cannot delete the shared root", self._call_tool(client, "delete_path", {"path": "."}))
+
+            # Undo sequence restores everything step by step
+            ok, _ = server.change_history.undo_last(self.root_dir)
+            self.assertTrue(ok)
+            self.assertTrue((self.root_dir / "dir_a" / "dup2.txt").is_file())
+
+            ok, _ = server.change_history.undo_last(self.root_dir)
+            self.assertTrue(ok)
+            self.assertTrue((self.root_dir / "dup.txt").is_file())
+
+    def test_git_info_tool(self):
+        with TestClient(self.app) as client:
+            no_git = self._call_tool(client, "git_info", {"action": "status"})
+            self.assertIn("not a git repository", no_git.lower())
+
+            subprocess.run(["git", "init"], cwd=str(self.root_dir), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.root_dir), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.root_dir), check=True)
+            subprocess.run(["git", "add", "hello.txt"], cwd=str(self.root_dir), check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.root_dir), capture_output=True, check=True)
+
+            log_out = self._call_tool(client, "git_info", {"action": "log"})
+            self.assertIn("init", log_out)
+            status_out = self._call_tool(client, "git_info", {"action": "status"})
+            self.assertIn("##", status_out)
+
+    def test_pause_kill_switch_and_oversized_body(self):
+        with TestClient(self.app) as client:
+            with server.state_lock:
+                server.state["paused"] = True
+            paused_resp = self._rpc(
+                client,
+                "tools/list",
+                {},
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            self.assertEqual(paused_resp.status_code, 503)
+
+            with server.state_lock:
+                server.state["paused"] = False
+            resumed_resp = self._rpc(
+                client,
+                "tools/list",
+                {},
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            self.assertEqual(resumed_resp.status_code, 200)
+
+            oversized = b"{" + b" " * (server.MAX_REQUEST_BODY_BYTES + 10) + b"}"
+            big_resp = client.post(
+                self.secret_path,
+                content=oversized,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            self.assertEqual(big_resp.status_code, 413)
+
+    def test_multi_mount_and_single_file_rw_ro(self):
+        chat_dir = Path(self.tmp_dir.name) / "chat_logs"
+        chat_dir.mkdir()
+        (chat_dir / "session.md").write_text("User: check bug\n", encoding="utf-8")
+
+        notes_file = Path(self.tmp_dir.name) / "notes.md"
+        notes_file.write_text("initial note\n", encoding="utf-8")
+        sibling_secret = Path(self.tmp_dir.name) / "other_secret.txt"
+        sibling_secret.write_text("do not read\n", encoding="utf-8")
+
+        server.mount_manager.clear()
+        server.mount_manager.add(self.root_dir, alias="project", mode="ro")
+        server.mount_manager.add(chat_dir, alias="chats", mode="ro")
+        server.mount_manager.add(notes_file, alias="notes.md", mode="rw")
+
+        with TestClient(self.app) as client:
+            root_list = self._call_tool(client, "list_files", {"subpath": "."})
+            self.assertIn("project/", root_list)
+            self.assertIn("chats/", root_list)
+            self.assertIn("notes.md", root_list)
+
+            tree = self._call_tool(client, "get_directory_tree", {"subpath": "."})
+            self.assertIn("project [ro]/", tree)
+            self.assertIn("chats [ro]/", tree)
+            self.assertIn("notes.md [FILE, rw]", tree)
+
+            self.assertIn("hello world", self._call_tool(client, "read_file", {"path": "project/hello.txt"}))
+            self.assertIn("check bug", self._call_tool(client, "read_file", {"path": "chats/session.md"}))
+            self.assertIn("initial note", self._call_tool(client, "read_file", {"path": "notes.md"}))
+
+            # Single-file traversal blocked
+            trav = self._call_tool(client, "read_file", {"path": "notes.md/../other_secret.txt"})
+            self.assertTrue(trav.startswith("Error:"), trav)
+
+            # RO project folder blocks write, RW single file allows write/edit + undo
+            ro_write = self._call_tool(client, "write_file", {"path": "project/blocked.txt", "content": "no"})
+            self.assertIn("READ-ONLY", ro_write)
+
+            rw_edit = self._call_tool(client, "edit_file", {
+                "path": "notes.md",
+                "old_text": "initial note",
+                "new_text": "updated note",
+            })
+            self.assertIn("+updated note", rw_edit)
+            self.assertEqual(notes_file.read_text(encoding="utf-8"), "updated note\n")
+
+            ok, _ = server.change_history.undo_last()
+            self.assertTrue(ok)
+            self.assertEqual(notes_file.read_text(encoding="utf-8"), "initial note\n")
+
+            # Cross-mount grep & search_files
+            grep_res = self._call_tool(client, "grep_search", {"query": "check bug"})
+            self.assertIn("chats/session.md:1:", grep_res)
+            sf_res = self._call_tool(client, "search_files", {"pattern": "*.md"})
+            self.assertIn("chats/session.md", sf_res)
+            self.assertIn("notes.md", sf_res)
+
+    def test_agent_bridge_read_post_and_disable(self):
+        with TestClient(self.app) as client:
+            # Even when project is strictly READ-ONLY, bridge_post works
+            p1 = json.loads(self._call_tool(client, "bridge_post", {
+                "message": "Please fix line 4 in hello.txt",
+                "sender": "chatgpt-reviewer",
+                "topic": "code-review",
+            }))
+            self.assertTrue(p1["ok"])
+            self.assertEqual(p1["id"], 1)
+
+            p2 = json.loads(self._call_tool(client, "bridge_post", {
+                "message": "Fixed!",
+                "sender": "local-agent",
+                "topic": "reply",
+                "reply_to": 1,
+            }))
+            self.assertEqual(p2["id"], 2)
+
+            r_all = json.loads(self._call_tool(client, "bridge_read", {}))
+            self.assertEqual(r_all["total_messages"], 2)
+            self.assertTrue(Path(r_all["bridge_markdown"]).is_file())
+            md_text = Path(r_all["bridge_markdown"]).read_text(encoding="utf-8")
+            self.assertIn("Please fix line 4", md_text)
+            self.assertIn("reply to #1", md_text)
+
+            r_since = json.loads(self._call_tool(client, "bridge_read", {"since_id": 1}))
+            self.assertEqual(r_since["returned"], 1)
+            self.assertEqual(r_since["messages"][0]["sender"], "local-agent")
+
+            with server.state_lock:
+                server.state["bridge_enabled"] = False
+            disabled = self._call_tool(client, "bridge_post", {"message": "test"})
+            self.assertIn("disabled", disabled.lower())
+
+    def test_read_chat_log_antigravity_and_openai(self):
+        agy_log = self.root_dir / "transcript.jsonl"
+        agy_lines = [
+            json.dumps({"type": "USER_INPUT", "created_at": "2026-12-01T10:00:00Z", "content": "Fix the login bug"}),
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T10:00:05Z",
+                "content": "I inspected auth.py and fixed it.",
+                "tool_calls": [{"name": "read_file"}, {"name": "edit_file"}],
+            }),
+            json.dumps({"role": "user", "content": "Now run tests"}),
+            json.dumps({"role": "assistant", "content": "All tests pass."}),
+        ]
+        agy_log.write_text("\n".join(agy_lines) + "\n", encoding="utf-8")
+
+        with TestClient(self.app) as client:
+            parsed = self._call_tool(client, "read_chat_log", {
+                "path": "transcript.jsonl",
+                "last_n": 10,
+                "include_tools": True,
+            })
+            self.assertIn("USER:\nFix the login bug", parsed)
+            self.assertIn("ASSISTANT (tools: read_file, edit_file):", parsed)
+            self.assertIn("All tests pass.", parsed)
+
+            last_two = self._call_tool(client, "read_chat_log", {
+                "path": "transcript.jsonl",
+                "last_n": 2,
+            })
+            self.assertNotIn("Fix the login bug", last_two)
+            self.assertIn("Now run tests", last_two)
+
+    def test_workspace_profiles_persistence(self):
+        mgr = fs_ops.MountManager()
+        mgr.add(self.root_dir, alias="proj", mode="ro")
+        note = Path(self.tmp_dir.name) / "pnote.md"
+        note.write_text("hi", encoding="utf-8")
+        mgr.add(note, alias="pnote.md", mode="rw")
+        saved = mgr.to_profile_dicts()
+
+        mgr2 = fs_ops.MountManager()
+        warns = mgr2.load_profile_dicts(saved)
+        self.assertEqual(warns, [])
+        mounts2 = mgr2.list_mounts()
+        self.assertEqual(len(mounts2), 2)
+        self.assertEqual(mounts2[0].alias, "proj")
+        self.assertEqual(mounts2[0].mode, "ro")
+        self.assertEqual(mounts2[1].alias, "pnote.md")
+        self.assertEqual(mounts2[1].mode, "rw")
+
+    def test_mcp_sdk_logger_silenced(self):
+        import logging
+        self.assertGreaterEqual(logging.getLogger("mcp.server.streamable_http").level, logging.WARNING)
+        self.assertGreaterEqual(logging.getLogger("mcp.server.streamable_http_manager").level, logging.WARNING)
+
+    def test_ui_renders_cleanly_in_plain_mode(self):
+        plain_theme = ui.Theme(force_no_color=True)
+        self.assertIn("Local Storage Sharing MCP", ui.render_banner(plain_theme, "3.0"))
+        self.assertIn("CONNECTED", ui.render_dashboard(plain_theme, {
+            "url": "https://example.ngrok-free.app/mcp/abc",
+            "folder": self.root_dir,
+            "mounts": [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")],
+            "tunnel_label": "ngrok",
+            "tunnel_alive": True,
+            "writable": False,
+            "paused": False,
+            "bridge_enabled": True,
+            "bridge_count": 2,
+            "quiet": True,
+            "autostop_minutes": 30,
+        }))
+        self.assertIn("Active Mounts", ui.render_mounts(plain_theme, [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")]))
+        self.assertIn("AI-to-AI Agent Bridge", ui.render_bridge(plain_theme, {"enabled": True, "md_path": "bridge.md", "count": 0}, []))
+        self.assertIn("Saved Workspace Profiles", ui.render_profiles(plain_theme, {"work": {"mounts": []}}))
+        self.assertIn("CLI Commands (v3.0)", ui.render_help(plain_theme))
+        self.assertIn("Uptime:", ui.render_stats(plain_theme, server.metrics.snapshot()))
+        self.assertIn("Recent Audit Log", ui.render_logs(plain_theme, server.metrics.recent_logs()))
+        self.assertIn("AI File Change History", ui.render_history(plain_theme, []))
+        self.assertIn("Recent Shared Folders", ui.render_recent_folders(plain_theme, [str(self.root_dir)], self.root_dir))
+
+    def test_config_persistence_and_permissions(self):
+        cfg_dir = Path(self.tmp_dir.name) / "cfg"
+        cfg_dir.mkdir()
+        orig_cfg = server.CONFIG_PATH
+        orig_ngrok = server.NGROK_CONFIG_PATH
+        try:
+            server.CONFIG_PATH = cfg_dir / "config.json"
+            server.NGROK_CONFIG_PATH = cfg_dir / ".ngrok.yml"
+
+            cfg1 = server.load_or_init_config()
+            cfg1["ngrok_domain"] = "my-mcp.ngrok-free.app"
+            cfg1["ngrok_authtoken"] = "ngrok-secret-token"
+            server.save_config(cfg1)
+
+            cfg2 = server.load_or_init_config()
+            self.assertEqual(cfg1["secret_token"], cfg2["secret_token"])
+            self.assertEqual(cfg2["ngrok_domain"], "my-mcp.ngrok-free.app")
+
+            ngrok_yml = server.NGROK_CONFIG_PATH.read_text(encoding="utf-8")
+            self.assertIn("ngrok-secret-token", ngrok_yml)
+            self.assertIn("web_addr: false", ngrok_yml)
+
+            self.assertEqual(stat.S_IMODE(server.CONFIG_PATH.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(server.NGROK_CONFIG_PATH.stat().st_mode), 0o600)
+        finally:
+            server.CONFIG_PATH = orig_cfg
+            server.NGROK_CONFIG_PATH = orig_ngrok
+
+    def test_find_ngrok_bin(self):
+        ngrok_path = server.find_ngrok_bin()
+        self.assertIsNotNone(ngrok_path)
+        self.assertTrue(Path(ngrok_path).is_file())
+        self.assertTrue(os.access(ngrok_path, os.X_OK))
+
+    def test_build_tunnel_env_strips_proxies(self):
+        orig = os.environ.copy()
+        try:
+            os.environ["HTTP_PROXY"] = "http://127.0.0.1:10809"
+            os.environ["https_proxy"] = "http://127.0.0.1:10809"
+            os.environ["ALL_PROXY"] = "socks5://127.0.0.1:10808"
+            env = server.build_tunnel_env()
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost")
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+
+    def test_run_sh_help_exits_cleanly(self):
+        run_sh = Path(__file__).resolve().parent / "run.sh"
+        res = subprocess.run(
+            [str(run_sh), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--setup", res.stdout)
+        self.assertIn("--quick", res.stdout)
+        self.assertIn("--writable", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

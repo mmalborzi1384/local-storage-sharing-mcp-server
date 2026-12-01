@@ -1,0 +1,9 @@
+config.json
+.ngrok.yml
+.cf_token
+.cli_history
+bridge/
+bin/
+.venv/
+__pycache__/
+*.pyc
