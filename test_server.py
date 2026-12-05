@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import stat
@@ -6,10 +7,12 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 from starlette.testclient import TestClient
 
+import doc_reader
 import fs_ops
 import server
 import ui
@@ -68,7 +71,7 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             payload["params"] = params
         return client.post(self.secret_path, json=payload, **kwargs)
 
-    def _call_tool(self, client: TestClient, name: str, arguments: dict) -> str:
+    def _call_tool_content(self, client: TestClient, name: str, arguments: dict) -> list[dict]:
         r = self._rpc(
             client,
             "tools/call",
@@ -76,7 +79,10 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             headers={"Accept": "application/json, text/event-stream"},
         )
         self.assertEqual(r.status_code, 200, r.text)
-        return r.json()["result"]["content"][0]["text"]
+        return r.json()["result"]["content"]
+
+    def _call_tool(self, client: TestClient, name: str, arguments: dict) -> str:
+        return self._call_tool_content(client, name, arguments)[0]["text"]
 
     def test_origins_and_cors_headers(self):
         origins = [
@@ -186,6 +192,7 @@ class MCPServerCompatibilityTests(unittest.TestCase):
                 "search_files",
                 "grep_search",
                 "read_file",
+                "view_file",
                 "read_multiple_files",
                 "get_file_info",
                 "git_info",
@@ -808,6 +815,398 @@ class MCPServerCompatibilityTests(unittest.TestCase):
         self.assertIn("--setup", res.stdout)
         self.assertIn("--quick", res.stdout)
         self.assertIn("--writable", res.stdout)
+
+    @staticmethod
+    def _build_minimal_pdf(pages_text: list[str]) -> bytes:
+        """Build a valid multi-page PDF 1.4 with readable ASCII text."""
+        objs: list[bytes] = []
+        # 1: Catalog, 2: Pages, 3: Font
+        num_pages = len(pages_text)
+        kids_refs = " ".join(f"{4 + i * 2} 0 R" for i in range(num_pages))
+        objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        objs.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids_refs}] /Count {num_pages} >>\nendobj\n".encode("ascii"))
+        objs.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+        for i, ptext in enumerate(pages_text):
+            page_obj_num = 4 + i * 2
+            content_obj_num = 5 + i * 2
+            safe_txt = ptext.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream = f"BT\n/F1 12 Tf\n72 720 Td\n({safe_txt}) Tj\nET\n".encode("ascii")
+            objs.append(
+                f"{page_obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>\nendobj\n".encode("ascii")
+            )
+            objs.append(
+                f"{content_obj_num} 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+                + stream
+                + b"\nendstream\nendobj\n"
+            )
+
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_pos = len(out)
+        out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+        out.extend(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(
+            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(out)
+
+    @staticmethod
+    def _write_zip(path: Path, files: dict[str, str | bytes]) -> None:
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, content in files.items():
+                zf.writestr(name, content.encode("utf-8") if isinstance(content, str) else content)
+
+    def test_document_reading_search_and_info_formats(self):
+        # 1. PDF (2 pages)
+        (self.root_dir / "sample.pdf").write_bytes(
+            self._build_minimal_pdf(["PDF Page One TokenAlpha", "PDF Page Two TokenBeta"])
+        )
+
+        # 2. DOCX (heading + Persian UTF-8 + table)
+        self._write_zip(
+            self.root_dir / "report.docx",
+            {
+                "word/document.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    "<w:body>"
+                    '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Project Summary</w:t></w:r></w:p>'
+                    "<w:p><w:r><w:t>سلام دنیا DocxNeedle</w:t></w:r></w:p>"
+                    "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>ColA</w:t></w:r></w:p></w:tc>"
+                    "<w:tc><w:p><w:r><w:t>ColB</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                    "</w:body></w:document>"
+                ),
+            },
+        )
+
+        # 3. XLSX (2 sheets, sharedStrings, number, sparse column C1)
+        self._write_zip(
+            self.root_dir / "budget.xlsx",
+            {
+                "xl/workbook.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets><sheet name="Overview" sheetId="1" r:id="rId1"/>'
+                    '<sheet name="Details" sheetId="2" r:id="rId2"/></sheets></workbook>'
+                ),
+                "xl/_rels/workbook.xml.rels": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/>'
+                    "</Relationships>"
+                ),
+                "xl/sharedStrings.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    "<si><t>Item</t></si><si><t>SparseCol</t></si><si><t>DetailRow</t></si></sst>"
+                ),
+                "xl/worksheets/sheet1.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>'
+                    '<row r="2"><c r="A2"><v>42</v></c></row>'
+                    "</sheetData></worksheet>"
+                ),
+                "xl/worksheets/sheet2.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="s"><v>2</v></c></row>'
+                    "</sheetData></worksheet>"
+                ),
+            },
+        )
+
+        # 4. PPTX (2 slides + speaker notes)
+        self._write_zip(
+            self.root_dir / "slides.pptx",
+            {
+                "ppt/slides/slide1.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide One Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+                ),
+                "ppt/slides/slide2.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide Two Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+                ),
+                "ppt/slides/_rels/slide1.xml.rels": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" '
+                    'Target="../notesSlides/notesSlide1.xml"/>'
+                    "</Relationships>"
+                ),
+                "ppt/notesSlides/notesSlide1.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Presenter Note Alpha</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+                ),
+            },
+        )
+
+        # 5. ODT / ODS / ODP
+        self._write_zip(
+            self.root_dir / "notes.odt",
+            {
+                "content.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:text>"
+                    '<text:h text:outline-level="1">ODT Heading</text:h>'
+                    "<text:p>ODT Paragraph Body</text:p>"
+                    "</office:text></office:body></office:document-content>"
+                )
+            },
+        )
+        self._write_zip(
+            self.root_dir / "sheet.ods",
+            {
+                "content.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:spreadsheet>"
+                    '<table:table table:name="Data">'
+                    "<table:table-row><table:table-cell><text:p>Key</text:p></table:table-cell>"
+                    "<table:table-cell><text:p>Val</text:p></table:table-cell></table:table-row>"
+                    "</table:table></office:spreadsheet></office:body></office:document-content>"
+                )
+            },
+        )
+        self._write_zip(
+            self.root_dir / "deck.odp",
+            {
+                "content.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:presentation>"
+                    '<draw:page draw:name="Intro"><draw:frame><draw:text-box><text:p>ODP Slide Text</text:p></draw:text-box></draw:frame></draw:page>'
+                    "</office:presentation></office:body></office:document-content>"
+                )
+            },
+        )
+
+        # 6. RTF (including Persian \uN escapes)
+        (self.root_dir / "memo.rtf").write_bytes(
+            rb"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}\uc1 Hello RTF \u1587?\u1604?\u1575?\u1605?\par Second RTF Line}"
+        )
+
+        # 7. EPUB
+        self._write_zip(
+            self.root_dir / "book.epub",
+            {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+                    "</container>"
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                    '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="ch1"/></spine></package>'
+                ),
+                "OEBPS/ch1.xhtml": "<html><body><h1>Chapter 1</h1><p>EPUB Chapter Content</p></body></html>",
+            },
+        )
+
+        # 8. Corrupt docx
+        (self.root_dir / "broken.docx").write_bytes(b"not a zip file")
+
+        with TestClient(self.app) as client:
+            # PDF full + pagination
+            pdf_text = self._call_tool(client, "read_file", {"path": "sample.pdf"})
+            self.assertIn("--- Page 1 ---", pdf_text)
+            self.assertIn("TokenAlpha", pdf_text)
+            self.assertIn("--- Page 2 ---", pdf_text)
+            self.assertIn("TokenBeta", pdf_text)
+            pdf_page1 = self._call_tool(client, "read_file", {"path": "sample.pdf", "start_line": 1, "end_line": 2})
+            self.assertIn("TokenAlpha", pdf_page1)
+            self.assertNotIn("TokenBeta", pdf_page1)
+
+            # pypdf fallback directly
+            pypdf_out = doc_reader._extract_pdf_pypdf(self.root_dir / "sample.pdf")
+            self.assertIn("TokenAlpha", pypdf_out)
+            self.assertIn("TokenBeta", pypdf_out)
+
+            # DOCX
+            docx_text = self._call_tool(client, "read_file", {"path": "report.docx"})
+            self.assertIn("# Project Summary", docx_text)
+            self.assertIn("سلام دنیا DocxNeedle", docx_text)
+            self.assertIn("ColA | ColB", docx_text)
+
+            # XLSX
+            xlsx_text = self._call_tool(client, "read_file", {"path": "budget.xlsx"})
+            self.assertIn("=== Sheet: Overview ===", xlsx_text)
+            self.assertIn("Item |  | SparseCol", xlsx_text)
+            self.assertIn("42", xlsx_text)
+            self.assertIn("=== Sheet: Details ===", xlsx_text)
+            self.assertIn("DetailRow", xlsx_text)
+
+            # PPTX
+            pptx_text = self._call_tool(client, "read_file", {"path": "slides.pptx"})
+            self.assertIn("--- Slide 1 ---", pptx_text)
+            self.assertIn("Slide One Title", pptx_text)
+            self.assertIn("[Speaker Notes]", pptx_text)
+            self.assertIn("Presenter Note Alpha", pptx_text)
+            self.assertIn("--- Slide 2 ---", pptx_text)
+
+            # ODF
+            self.assertIn("# ODT Heading", self._call_tool(client, "read_file", {"path": "notes.odt"}))
+            self.assertIn("Key | Val", self._call_tool(client, "read_file", {"path": "sheet.ods"}))
+            self.assertIn("ODP Slide Text", self._call_tool(client, "read_file", {"path": "deck.odp"}))
+
+            # RTF
+            rtf_text = self._call_tool(client, "read_file", {"path": "memo.rtf"})
+            self.assertIn("Hello RTF سلام", rtf_text)
+            self.assertIn("Second RTF Line", rtf_text)
+
+            # EPUB
+            epub_text = self._call_tool(client, "read_file", {"path": "book.epub"})
+            self.assertIn("Chapter 1", epub_text)
+            self.assertIn("EPUB Chapter Content", epub_text)
+
+            # read_multiple_files across text + docs
+            batch = self._call_tool(client, "read_multiple_files", {"paths": ["hello.txt", "sample.pdf", "report.docx"]})
+            self.assertIn("hello world", batch)
+            self.assertIn("TokenAlpha", batch)
+            self.assertIn("DocxNeedle", batch)
+
+            # fetch
+            fetched = json.loads(self._call_tool(client, "fetch", {"id": "report.docx"}))
+            self.assertIn("DocxNeedle", fetched["text"])
+            self.assertEqual(fetched["metadata"]["document_format"], "Word (.docx)")
+
+            # get_file_info
+            doc_info = json.loads(self._call_tool(client, "get_file_info", {"path": "sample.pdf"}))
+            self.assertEqual(doc_info["type"], "document")
+            self.assertTrue(doc_info["readable"])
+            self.assertEqual(doc_info["document_format"], "PDF")
+
+            bin_info = json.loads(self._call_tool(client, "get_file_info", {"path": "bin.dat"}))
+            self.assertEqual(bin_info["type"], "binary")
+            self.assertFalse(bin_info["readable"])
+
+            # grep_search & search inside documents
+            grep_pdf = self._call_tool(client, "grep_search", {"query": "TokenBeta"})
+            self.assertIn("sample.pdf", grep_pdf)
+            grep_docx = self._call_tool(client, "grep_search", {"query": "DocxNeedle"})
+            self.assertIn("report.docx", grep_docx)
+
+            search_res = json.loads(self._call_tool(client, "search", {"query": "DocxNeedle"}))
+            self.assertTrue(any(r["id"] == "report.docx" and "DocxNeedle" in r["snippet"] for r in search_res["results"]))
+
+            # edit_file blocked on documents
+            with server.state_lock:
+                server.state["writable"] = True
+            edit_err = self._call_tool(client, "edit_file", {"path": "report.docx", "old_text": "DocxNeedle", "new_text": "X"})
+            self.assertTrue(edit_err.startswith("Error:"))
+
+            # Corrupt document error
+            broken_err = self._call_tool(client, "read_file", {"path": "broken.docx"})
+            self.assertTrue(broken_err.startswith("Error: Failed to read document"))
+
+            # Unsupported binary error lists supported formats
+            bin_err = self._call_tool(client, "read_file", {"path": "bin.dat"})
+            self.assertIn("Supported document formats:", bin_err)
+
+    def test_view_file_images_pdf_pages_and_embedded_images(self):
+        # Minimal valid 1x1 PNG
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        (self.root_dir / "diagram.png").write_bytes(tiny_png)
+
+        # 2-page PDF
+        (self.root_dir / "scanned.pdf").write_bytes(
+            self._build_minimal_pdf(["Scanned Page 1", "Scanned Page 2"])
+        )
+
+        # DOCX with embedded PNG
+        self._write_zip(
+            self.root_dir / "with_chart.docx",
+            {
+                "word/document.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    "<w:body><w:p><w:r><w:t>See chart</w:t></w:r></w:p></w:body></w:document>"
+                ),
+                "word/media/chart1.png": tiny_png,
+            },
+        )
+
+        with TestClient(self.app) as client:
+            # 1. Direct PNG via view_file
+            img_blocks = self._call_tool_content(client, "view_file", {"path": "diagram.png"})
+            self.assertEqual(len(img_blocks), 2)
+            self.assertEqual(img_blocks[0]["type"], "text")
+            self.assertEqual(img_blocks[1]["type"], "image")
+            self.assertEqual(img_blocks[1]["mimeType"], "image/png")
+            self.assertEqual(base64.b64decode(img_blocks[1]["data"]), tiny_png)
+
+            # 2. PDF pages rendered via pdftoppm -> JPEG ImageContent
+            pdf_blocks = self._call_tool_content(
+                client, "view_file", {"path": "scanned.pdf", "start_page": 1, "end_page": 2}
+            )
+            self.assertEqual(len(pdf_blocks), 3)
+            self.assertIn("pages 1-2 of 2", pdf_blocks[0]["text"])
+            for blk in pdf_blocks[1:]:
+                self.assertEqual(blk["type"], "image")
+                self.assertEqual(blk["mimeType"], "image/jpeg")
+                raw_jpeg = base64.b64decode(blk["data"])
+                self.assertTrue(raw_jpeg.startswith(b"\xff\xd8\xff"))
+
+            # 3. Out-of-bounds PDF page returns clean error
+            oob = self._call_tool_content(client, "view_file", {"path": "scanned.pdf", "start_page": 99})
+            self.assertTrue(oob[0]["text"].startswith("Error:"))
+
+            # 4. Embedded image extraction from DOCX
+            emb_blocks = self._call_tool_content(
+                client, "view_file", {"path": "with_chart.docx", "mode": "embedded"}
+            )
+            self.assertEqual(len(emb_blocks), 2)
+            self.assertEqual(emb_blocks[1]["type"], "image")
+            self.assertEqual(emb_blocks[1]["mimeType"], "image/png")
+            self.assertEqual(base64.b64decode(emb_blocks[1]["data"]), tiny_png)
+
+            # 5. read_file on PNG hints view_file
+            read_img_hint = self._call_tool(client, "read_file", {"path": "diagram.png"})
+            self.assertIn("view_file", read_img_hint)
+
+            # 6. get_file_info on PNG and PDF
+            png_info = json.loads(self._call_tool(client, "get_file_info", {"path": "diagram.png"}))
+            self.assertEqual(png_info["type"], "image")
+            self.assertTrue(png_info["viewable_visually"])
+            self.assertFalse(png_info["readable"])
+
+            pdf_info = json.loads(self._call_tool(client, "get_file_info", {"path": "scanned.pdf"}))
+            self.assertEqual(pdf_info["type"], "document")
+            self.assertTrue(pdf_info["viewable_visually"])
+            self.assertEqual(pdf_info["page_count"], 2)
+
+            # 7. Security: traversal and Secret Shield enforced on view_file
+            trav = self._call_tool(client, "view_file", {"path": "../../etc/passwd"})
+            self.assertTrue(trav.startswith("Error:"))
+            sec = self._call_tool(client, "view_file", {"path": ".env"})
+            self.assertIn("Secret Shield", sec)
 
 
 if __name__ == "__main__":

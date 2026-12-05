@@ -1,5 +1,6 @@
 import argparse
 import atexit
+import base64
 import contextlib
 import ctypes
 import difflib
@@ -35,13 +36,13 @@ for _logger_name in (
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.applications import Starlette
 
 import fs_ops
 import ui
 
-VERSION = "3.5"
+VERSION = "3.7"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -1005,7 +1006,7 @@ def grep_search(
     context_lines: int = 0,
     max_matches: int = 100,
 ) -> str:
-    """Search for text or a regex pattern inside files across all mounts, returning file paths and line numbers."""
+    """Search for text or a regex pattern inside text files and documents (.pdf, .docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .epub) across all mounts."""
     try:
         _, block_secrets, respect_gitignore = _get_flags()
         mounts = mount_manager.list_mounts()
@@ -1040,15 +1041,13 @@ def grep_search(
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
 def read_file(path: str, start_line: int | None = None, end_line: int | None = None) -> str:
-    """Read a UTF-8 text file inside any mounted folder or single-file mount."""
+    """Read a UTF-8 text/code file or extract text from documents (.pdf, .docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .epub, .doc, .xls, .ppt)."""
     try:
         _, block_secrets, _ = _get_flags()
         _mount, target = mount_manager.resolve(path, block_secrets=block_secrets)
         if target is None or not target.is_file():
             return f"Error: '{path}' does not exist or is not a file."
-        if fs_ops.is_binary_file(target):
-            return f"Error: '{path}' appears to be a binary file and cannot be read as text."
-        text, _ = fs_ops.stream_read_file(
+        text, _ = fs_ops.read_file_content(
             target, start_line=start_line, end_line=end_line, max_chars=MAX_READ_CHARS
         )
         return text
@@ -1057,8 +1056,44 @@ def read_file(path: str, start_line: int | None = None, end_line: int | None = N
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
+def view_file(
+    path: str,
+    start_page: int = 1,
+    end_page: int | None = None,
+    dpi: int = 140,
+    mode: str = "auto",
+) -> list[TextContent | ImageContent]:
+    """Visually inspect an image (.png, .jpg, .webp, .gif), scanned/image-only PDF, charts/diagrams in PDFs, or rendered pages / embedded images of Office documents (.docx, .pptx, .odt, .odp, .xlsx, .ods, .doc, .ppt, .rtf, .epub) using native MCP ImageContent (no local OCR)."""
+    try:
+        _, block_secrets, _ = _get_flags()
+        _mount, target = mount_manager.resolve(path, block_secrets=block_secrets)
+        if target is None or not target.is_file():
+            return [TextContent(type="text", text=f"Error: '{path}' does not exist or is not a file.")]
+
+        summary, images = fs_ops.view_file_visually(
+            target,
+            start_page=start_page,
+            end_page=end_page,
+            dpi=dpi,
+            mode=mode,
+        )
+        blocks: list[TextContent | ImageContent] = [TextContent(type="text", text=summary)]
+        for _label, raw_bytes, mime_type in images:
+            blocks.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(raw_bytes).decode("ascii"),
+                    mime_type=mime_type,
+                )
+            )
+        return blocks
+    except (ValueError, PermissionError, OSError) as exc:
+        return [TextContent(type="text", text=f"Error: {exc}")]
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
 def read_multiple_files(paths: list[str]) -> str:
-    """Read up to 10 text files in a single call across any mounted folders or files."""
+    """Read up to 10 text files or supported documents (.pdf, .docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .epub, .doc, .xls, .ppt) in a single call."""
     try:
         _, block_secrets, _ = _get_flags()
         if not paths:
@@ -1074,14 +1109,14 @@ def read_multiple_files(paths: list[str]) -> str:
                 if mount is None or target is None or not target.is_file():
                     chunks.append(f"=== {raw_path} ===\nError: does not exist or is not a file.")
                     continue
-                if fs_ops.is_binary_file(target):
-                    chunks.append(f"=== {raw_path} ===\nError: binary file.")
-                    continue
                 per_file_cap = min(remaining, MAX_READ_CHARS)
                 if per_file_cap <= 0:
                     chunks.append(f"=== {raw_path} ===\n... [skipped: batch output limit reached]")
                     break
-                text, _ = fs_ops.stream_read_file(target, max_chars=per_file_cap)
+                text, meta = fs_ops.read_file_content(target, max_chars=per_file_cap)
+                if meta.get("error"):
+                    chunks.append(f"=== {raw_path} ===\n{text}")
+                    continue
                 remaining -= len(text)
                 if mount.kind == "file":
                     label = mount.alias
@@ -1115,9 +1150,13 @@ def get_file_info(path: str) -> str:
         if target.is_dir():
             return json.dumps({"path": rel, "type": "directory", "modified_utc": mtime}, ensure_ascii=False)
 
-        binary = fs_ops.is_binary_file(target)
+        is_doc = fs_ops.is_extractable_document(target)
+        is_img = fs_ops.is_image_file(target)
+        doc_fmt = fs_ops.get_document_format(target) if is_doc else None
+        binary = False if (is_doc or is_img) else fs_ops.is_binary_file(target)
+        file_type = "document" if is_doc else ("image" if is_img else ("binary" if binary else "text"))
         line_count = None
-        if not binary and st.st_size <= 10 * 1024 * 1024:
+        if not is_doc and not is_img and not binary and st.st_size <= 10 * 1024 * 1024:
             with target.open("rb") as f:
                 line_count = sum(1 for _ in f)
 
@@ -1129,16 +1168,25 @@ def get_file_info(path: str) -> str:
                     h.update(block)
             sha256_hash = h.hexdigest()
 
-        return json.dumps({
+        info_payload = {
             "path": rel,
-            "type": "binary" if binary else "text",
+            "type": file_type,
+            "readable": is_doc or (not is_img and not binary),
+            "viewable_visually": is_doc or is_img,
             "mode": "read-write" if _is_mount_writable(mount) else "read-only",
             "size_bytes": st.st_size,
             "size_human": ui.format_bytes(st.st_size),
             "line_count": line_count,
             "sha256": sha256_hash,
             "modified_utc": mtime,
-        }, ensure_ascii=False)
+        }
+        if doc_fmt:
+            info_payload["document_format"] = doc_fmt
+        if target.suffix.lower() == ".pdf":
+            page_count = fs_ops.get_pdf_page_count(target)
+            if page_count is not None:
+                info_payload["page_count"] = page_count
+        return json.dumps(info_payload, ensure_ascii=False)
     except (ValueError, PermissionError, OSError) as exc:
         return f"Error: {exc}"
 
@@ -1418,8 +1466,8 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
             return f"Error: '{path}' does not exist or is not a file."
         if not _is_mount_writable(mount):
             return f"Error: '{mount.alias}' is in READ-ONLY mode. User must run 'rw' or 'chmod {mount.alias} rw' in CLI."
-        if fs_ops.is_binary_file(target):
-            return f"Error: '{path}' is a binary file."
+        if fs_ops.is_extractable_document(target) or fs_ops.is_binary_file(target):
+            return f"Error: '{path}' is a binary/document file and cannot be edited as plain text."
 
         original = target.read_text(encoding="utf-8", errors="replace")
         occurrences = original.count(old_text)
@@ -1529,7 +1577,7 @@ def delete_path(path: str) -> str:
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
 def search(query: str) -> str:
-    """Search file names and text contents across all mounts. Returns JSON results with id, title, url, and snippet."""
+    """Search file names and text contents (including PDF, Word, Excel, PowerPoint, ODF, RTF, EPUB) across all mounts. Returns JSON results."""
     try:
         _, block_secrets, respect_gitignore = _get_flags()
         mounts = mount_manager.list_mounts()
@@ -1547,10 +1595,17 @@ def search(query: str) -> str:
                 size = rfp.stat().st_size
             except OSError:
                 return
-            if size <= MAX_SEARCH_FILE_BYTES:
+            is_fast_doc = fs_ops.is_fast_extractable_document(rfp)
+            max_sz = fs_ops.MAX_GREP_DOC_BYTES if is_fast_doc else MAX_SEARCH_FILE_BYTES
+            if size <= max_sz:
                 try:
-                    if not fs_ops.is_binary_file(rfp):
+                    text: str | None = None
+                    if is_fast_doc:
+                        text = fs_ops.doc_reader.extract_document_text(rfp)
+                    elif not fs_ops.is_binary_file(rfp):
                         text = rfp.read_text(encoding="utf-8", errors="replace")
+
+                    if text is not None:
                         idx = text.lower().find(q) if q else 0
                         if idx != -1:
                             line_no = text[:idx].count("\n") + 1
@@ -1562,7 +1617,7 @@ def search(query: str) -> str:
                             return
                     elif not name_match:
                         return
-                except OSError:
+                except Exception:
                     if not name_match:
                         return
             elif not name_match:
@@ -1628,17 +1683,18 @@ def search(query: str) -> str:
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
 def fetch(id: str) -> str:
-    """Fetch the full text content of a file by its relative id/path from any mounted folder or file."""
+    """Fetch the full text content of a text file or document (.pdf, .docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .epub, .doc, .xls, .ppt) by its relative id/path."""
     try:
         _, block_secrets, _ = _get_flags()
         mount, target = mount_manager.resolve(id, block_secrets=block_secrets)
         if mount is None or target is None or not target.is_file():
             return json.dumps({"error": f"'{id}' does not exist or is not a file."}, ensure_ascii=False)
-        if fs_ops.is_binary_file(target):
-            return json.dumps({"error": f"'{id}' is a binary file."}, ensure_ascii=False)
 
         size_bytes = target.stat().st_size
-        text, meta = fs_ops.stream_read_file(target, max_chars=MAX_READ_CHARS)
+        text, meta = fs_ops.read_file_content(target, max_chars=MAX_READ_CHARS)
+        if meta.get("error"):
+            return json.dumps({"error": text}, ensure_ascii=False)
+
         multi = len(mount_manager.list_mounts()) > 1
         if mount.kind == "file":
             rel = mount.alias
@@ -1646,16 +1702,20 @@ def fetch(id: str) -> str:
             sub = target.relative_to(mount.path).as_posix()
             rel = f"{mount.alias}/{sub}" if multi else sub
 
+        metadata = {
+            "size_bytes": size_bytes,
+            "total_lines": meta.get("total_lines"),
+            "truncated": meta.get("truncated", False),
+        }
+        if meta.get("is_document") and meta.get("document_format"):
+            metadata["document_format"] = meta["document_format"]
+
         return json.dumps({
             "id": rel,
             "title": target.name,
             "text": text,
             "url": f"file:///{rel}",
-            "metadata": {
-                "size_bytes": size_bytes,
-                "total_lines": meta.get("total_lines"),
-                "truncated": meta.get("truncated", False),
-            },
+            "metadata": metadata,
         }, ensure_ascii=False)
     except (ValueError, PermissionError, OSError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import doc_reader
+
 DEFAULT_IGNORED_DIRS = {
     ".git",
     "__pycache__",
@@ -74,6 +76,16 @@ SECRET_GLOB_PATTERNS = (
 MAX_BACKUP_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_ENTRIES = 50
 MAX_GREP_FILE_BYTES = 1024 * 1024
+MAX_GREP_DOC_BYTES = 5 * 1024 * 1024
+
+is_extractable_document = doc_reader.is_extractable_document
+is_fast_extractable_document = doc_reader.is_fast_extractable_document
+is_image_file = doc_reader.is_image_file
+is_visually_viewable = doc_reader.is_visually_viewable
+get_pdf_page_count = doc_reader.get_pdf_page_count
+view_file_visually = doc_reader.view_file_visually
+get_document_format = doc_reader.get_document_format
+supported_document_formats_str = doc_reader.supported_document_formats_str
 
 
 def is_secret_path(rel_posix: str) -> bool:
@@ -514,6 +526,39 @@ def stream_read_file(
             "Use start_line and end_line to read further.]"
         )
     return text, {"total_lines": total_lines, "truncated": truncated}
+
+
+def read_file_content(
+    target: Path,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    max_chars: int = 200_000,
+) -> tuple[str, dict]:
+    """Read a UTF-8 text file or extract readable text from supported documents."""
+    if doc_reader.is_extractable_document(target):
+        try:
+            return doc_reader.read_document(
+                target, start_line=start_line, end_line=end_line, max_chars=max_chars
+            )
+        except Exception as exc:
+            return f"Error: Failed to read document '{target.name}': {exc}", {"error": True}
+
+    if doc_reader.is_image_file(target):
+        return (
+            f"Error: '{target.name}' is an image file ({target.suffix.lower()}). "
+            f"Call view_file(path='{target.name}') to inspect it visually.",
+            {"error": True, "binary": True},
+        )
+
+    if is_binary_file(target):
+        ext_label = target.suffix.lower() or "unknown"
+        return (
+            f"Error: '{target.name}' appears to be a binary file ({ext_label}) and cannot be read as text. "
+            f"Supported document formats: {doc_reader.supported_document_formats_str()} (plus all UTF-8 text/code files).",
+            {"error": True, "binary": True},
+        )
+
+    return stream_read_file(target, start_line=start_line, end_line=end_line, max_chars=max_chars)
 
 
 def atomic_write_text(target: Path, content: str) -> None:
@@ -1167,10 +1212,15 @@ def grep_in_workspace(
             if not (fnmatch.fnmatch(rfp.name, glob_clean) or fnmatch.fnmatch(display_rel, glob_clean)):
                 return False
         try:
-            if rfp.stat().st_size > MAX_GREP_FILE_BYTES or is_binary_file(rfp):
-                return False
-            lines = rfp.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+            if doc_reader.is_fast_extractable_document(rfp):
+                if rfp.stat().st_size > MAX_GREP_DOC_BYTES:
+                    return False
+                lines = doc_reader.extract_document_text(rfp).splitlines()
+            else:
+                if rfp.stat().st_size > MAX_GREP_FILE_BYTES or is_binary_file(rfp):
+                    return False
+                lines = rfp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
             return False
 
         for idx, line_text in enumerate(lines):
