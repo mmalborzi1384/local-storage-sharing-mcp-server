@@ -158,6 +158,7 @@ def step_info(theme: Theme, text: str) -> str:
 
 def render_dashboard(theme: Theme, info: dict) -> str:
     url = info.get("url", "-")
+    local_url = info.get("local_url", "-")
     folder = str(info.get("folder") or "-")
     mounts = info.get("mounts") or []
     tunnel_label = info.get("tunnel_label", "-")
@@ -169,6 +170,7 @@ def render_dashboard(theme: Theme, info: dict) -> str:
     is_git = bool(info.get("is_git", False))
     bridge_enabled = bool(info.get("bridge_enabled", True))
     bridge_count = int(info.get("bridge_count", 0))
+    attached_chat = info.get("attached_chat")
     quiet = bool(info.get("quiet", False))
     autostop_minutes = int(info.get("autostop_minutes", 0))
 
@@ -178,7 +180,7 @@ def render_dashboard(theme: Theme, info: dict) -> str:
         tunnel_badge = theme.style("● STOPPED", theme.bold, theme.bright_red)
 
     if paused:
-        mode_badge = theme.style("⏸ PAUSED (همه درخواست‌ها مسدود)", theme.bold, theme.bright_magenta)
+        mode_badge = theme.style("⏸ PAUSED (همه درخواست‌های اینترنتی مسدود)", theme.bold, theme.bright_magenta)
     elif any(getattr(m, "mode", "ro") == "rw" for m in mounts) or writable:
         mode_badge = theme.style("✎ READ-WRITE (نوشتن فعال)", theme.bold, theme.bright_yellow)
     else:
@@ -187,19 +189,25 @@ def render_dashboard(theme: Theme, info: dict) -> str:
     shield_badge = theme.style("ON", theme.bright_green) if block_secrets else theme.style("OFF", theme.bright_red)
     ignore_badge = theme.style("ON", theme.bright_green) if respect_gitignore else theme.style("OFF", theme.yellow)
     bridge_badge = (
-        theme.style(f"ON ({bridge_count} msgs)", theme.bright_cyan)
+        theme.style(f"ON ({bridge_count} msgs | RAM)", theme.bright_cyan)
         if bridge_enabled
         else theme.style("OFF", theme.dim)
+    )
+    chat_badge = (
+        theme.style(Path(str(attached_chat)).name, theme.bright_green)
+        if attached_chat
+        else theme.style("Not attached", theme.dim)
     )
     quiet_badge = f"  |  Quiet: {theme.style('ON', theme.yellow)}" if quiet else ""
     auto_badge = f"  |  Autostop: {theme.style(f'{autostop_minutes}m', theme.cyan)}" if autostop_minutes > 0 else ""
     git_badge = theme.style("Git Repo", theme.cyan) if is_git else theme.style("No Git", theme.dim)
 
-    sep = theme.style("─" * 70, theme.dim)
+    sep = theme.style("─" * 72, theme.dim)
     lines = [
         "",
         sep,
-        f"  {theme.style('MCP URL:', theme.bold)}      {theme.style(url, theme.bold, theme.bright_cyan)}",
+        f"  {theme.style('Remote URL:', theme.bold)}   {theme.style(url, theme.bold, theme.bright_cyan)}  {theme.style('(سایت)', theme.dim)}",
+        f"  {theme.style('Local URL:', theme.bold)}    {theme.style(local_url, theme.bright_green)}  {theme.style('(فقط ایجنت محلی)', theme.dim)}",
         f"  {theme.style('Tunnel:', theme.bold)}       {tunnel_badge}  {theme.style('(' + tunnel_label + ')', theme.dim)}",
     ]
 
@@ -216,9 +224,10 @@ def render_dashboard(theme: Theme, info: dict) -> str:
 
     lines.extend([
         f"  {theme.style('Mode:', theme.bold)}         {mode_badge}",
-        f"  {theme.style('Protections:', theme.bold)}  Secret Shield: {shield_badge}  |  .gitignore: {ignore_badge}  |  Bridge: {bridge_badge}{quiet_badge}{auto_badge}",
+        f"  {theme.style('Agent Chat:', theme.bold)}   {chat_badge}  |  {theme.style('Bridge:', theme.bold)} {bridge_badge}",
+        f"  {theme.style('Protections:', theme.bold)}  Secret Shield: {shield_badge}  |  .gitignore: {ignore_badge}{quiet_badge}{auto_badge}",
         sep,
-        f"  {theme.style('Quick:', theme.dim)}  help | mount | allow | bridge | profile | rw/ro | pause | quiet | exit",
+        f"  {theme.style('Quick:', theme.dim)}  help | bridge [full] | chat <path> | mount | allow | rw/ro | quiet on/off | exit",
         "",
     ])
     return "\n".join(lines)
@@ -239,31 +248,67 @@ def render_mounts(theme: Theme, mounts: list) -> str:
     return "\n".join(lines)
 
 
-def render_bridge(theme: Theme, bridge_info: dict, recent_msgs: list[dict]) -> str:
-    sep = theme.style("─" * 70, theme.dim)
+def render_bridge(theme: Theme, bridge_info: dict, recent_msgs: list[dict], full: bool = False) -> str:
+    sep = theme.style("─" * 72, theme.dim)
     enabled = bridge_info.get("enabled", True)
     badge = theme.style("ON", theme.bright_green) if enabled else theme.style("OFF", theme.red)
+    attached = bridge_info.get("attached_chat") or "(none — auto-set by local agent or 'chat <path>')"
     lines = [
         "",
         sep,
-        f"  {theme.style('AI-to-AI Agent Bridge', theme.bold, theme.bright_cyan)}  [{badge}]",
-        f"  Markdown File: {bridge_info.get('md_path', '-')}",
+        f"  {theme.style('Two-Way AI Agent Bridge', theme.bold, theme.bright_cyan)}  [{badge}]  {theme.style('RAM-only (zero files)', theme.dim)}",
+        f"  Attached Chat: {attached}",
         f"  Messages:      {bridge_info.get('count', 0)}",
     ]
     if recent_msgs:
-        lines.append(f"  {theme.style('Latest Messages:', theme.bold)}")
-        for m in recent_msgs[-5:]:
+        display_msgs = recent_msgs if full else recent_msgs[-5:]
+        lines.append(f"  {theme.style('Messages:' if full else 'Latest Messages:', theme.bold)}")
+        for m in display_msgs:
             mid = m.get("id", "?")
             sender = m.get("sender", "?")
             topic = m.get("topic", "review")
+            verdict = m.get("verdict")
             ts = m.get("timestamp", "")
-            preview = str(m.get("message", "")).replace("\n", " ").strip()[:85]
-            lines.append(f"    {theme.style(f'#{mid}', theme.cyan)} [{sender} | {topic}] {theme.style(ts, theme.dim)}")
-            lines.append(f"       {preview}")
+            verdict_str = f" | {theme.style(verdict.upper(), theme.bright_magenta)}" if verdict else ""
+            git_note = theme.style(" [+git diff]", theme.dim) if m.get("git_context") else ""
+            lines.append(f"    {theme.style(f'#{mid}', theme.cyan)} [{sender} | {topic}{verdict_str}] {theme.style(ts, theme.dim)}{git_note}")
+            msg_text = str(m.get("message", ""))
+            if full:
+                for msg_line in msg_text.splitlines():
+                    lines.append(f"       {msg_line}")
+            else:
+                preview = msg_text.replace("\n", " ").strip()[:100]
+                lines.append(f"       {preview}")
     else:
-        lines.append(f"  {theme.style('(هنوز پیامی ثبت نشده است)', theme.dim)}")
+        lines.append(f"  {theme.style('(هنوز پیامی بین ایجنت محلی و سایت ردوبدل نشده است)', theme.dim)}")
     lines.extend([sep, ""])
     return "\n".join(lines)
+
+
+def render_local_config(theme: Theme, port: int = 8765) -> str:
+    local_url = f"http://127.0.0.1:{port}/local"
+    snippet = (
+        '{\n'
+        '  "mcpServers": {\n'
+        '    "lss-reviewer-bridge": {\n'
+        f'      "url": "{local_url}"\n'
+        '    }\n'
+        '  }\n'
+        '}'
+    )
+    sep = theme.style("─" * 72, theme.dim)
+    return "\n".join([
+        "",
+        sep,
+        f"  {theme.style('Local Agent MCP Config (localhost-only, zero background usage)', theme.bold, theme.bright_cyan)}",
+        f"  Local Endpoint: {theme.style(local_url, theme.bright_green)}",
+        "",
+        snippet,
+        "",
+        f"  {theme.style('این بلوک را یک‌بار در تنظیمات MCP ایجنت محلی (Antigravity / Claude Code / Cursor) قرار دهید.', theme.dim)}",
+        sep,
+        "",
+    ])
 
 
 def render_profiles(theme: Theme, profiles: dict) -> str:
@@ -294,12 +339,14 @@ def render_help(theme: Theme) -> str:
             ("recent", "نمایش ۱۰ پوشه اخیر برای جابه‌جایی سریع"),
             ("rw [alias|all] / ro [alias]", "تغییر حالت به Read-Write یا Read-Only"),
         ]),
-        ("پل ارتباطی ایجنت‌ها (AI-to-AI Bridge)", [
-            ("bridge", "نمایش وضعیت و آخرین پیام‌های پل ارتباطی ایجنت‌ها"),
+        ("پل ارتباطی دوطرفه ایجنت‌ها (Two-Way AI Bridge — RAM-only)", [
+            ("bridge [full]", "نمایش وضعیت و پیام‌های ردوبدل‌شده (full = متن کامل)"),
             ("bridge on|off", "فعال/غیرفعال کردن پل ارتباطی"),
             ("bridge send <msg>", "ارسال پیام از طرف شما به پل (برای مطالعه سایت)"),
-            ("bridge file <path>", "تغییر مسیر فایل/پوشه پل (مثلاً داخل پروژه)"),
-            ("bridge clear", "پاک‌کردن تاریخچه پیام‌های پل"),
+            ("bridge export [path]", "ذخیره خروجی مکالمات پل در یک فایل Markdown (اختیاری)"),
+            ("bridge clear", "پاک‌کردن پیام‌های پل از حافظه رم"),
+            ("chat [<path>|off]", "معرفی/حذف فایل چت فعلی ایجنت محلی برای مطالعه سایت"),
+            ("local-config", "نمایش کانفیگ آماده اتصال ایجنت محلی به /local"),
         ]),
         ("امنیت، پروفایل و مانیتورینگ (Security, Profiles & Monitoring)", [
             ("pause / resume", "توقف موقت (503) یا ازسرگیری دسترسی هوش مصنوعی"),
@@ -511,7 +558,7 @@ def setup_readline(commands: list[str], history_file: Path) -> None:
         buf = readline.get_line_buffer()
         stripped = buf.lstrip()
 
-        if any(stripped.startswith(p) for p in ("dir ", "mount ", "allow ")):
+        if any(stripped.startswith(p) for p in ("dir ", "mount ", "allow ", "chat ")):
             cmd_prefix, _, partial = stripped.partition(" ")
             expanded = os.path.expanduser(partial)
             parent = os.path.dirname(expanded) or "."
@@ -535,7 +582,7 @@ def setup_readline(commands: list[str], history_file: Path) -> None:
             return opts[state_idx] if state_idx < len(opts) else None
 
         if stripped.startswith("bridge "):
-            opts = [o for o in ("on", "off", "send", "clear", "file") if o.startswith(text)]
+            opts = [o for o in ("full", "on", "off", "send", "export", "clear") if o.startswith(text)]
             return opts[state_idx] if state_idx < len(opts) else None
 
         if stripped.startswith("profile "):

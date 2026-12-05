@@ -1,5 +1,6 @@
 import argparse
 import atexit
+import contextlib
 import ctypes
 import difflib
 import hashlib
@@ -35,11 +36,12 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from starlette.applications import Starlette
 
 import fs_ops
 import ui
 
-VERSION = "3.0"
+VERSION = "3.5"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -90,7 +92,7 @@ state = {
 }
 
 mount_manager = fs_ops.MountManager()
-agent_bridge = fs_ops.AgentBridge(BASE_DIR / "bridge")
+agent_bridge = fs_ops.AgentBridge()
 change_history = fs_ops.ChangeHistory()
 theme = ui.Theme()
 console = ui.ConsoleManager(theme)
@@ -284,13 +286,25 @@ def create_mcp_server() -> MCPServer:
         instructions=(
             "Provides secure access to one or more mounted folders and single files. "
             "Start with get_workspace_info, get_directory_tree, or list_files to explore mounted paths. "
-            "Use read_chat_log to read agent .jsonl/.json/.md chat transcripts cleanly. "
-            "Use bridge_read and bridge_post to exchange review messages with the local coding agent even when project files are read-only."
+            "Use read_agent_chat to inspect the active local coding agent conversation, or read_chat_log for a specific file. "
+            "Use bridge_read and bridge_reply to exchange review messages with the local coding agent even when project files are read-only."
+        ),
+    )
+
+
+def create_local_mcp_server() -> MCPServer:
+    return MCPServer(
+        "local-storage-sharing-bridge-local",
+        instructions=(
+            "Localhost-only two-way review bridge to your online AI reviewer (ChatGPT / Claude / Gemini). "
+            "Use reviewer_attach_chat to share your active chat transcript, reviewer_ask to send a review request + git diff, "
+            "reviewer_read to check existing replies, and reviewer_wait to block until the reviewer replies."
         ),
     )
 
 
 mcp = create_mcp_server()
+local_mcp = create_local_mcp_server()
 
 
 def detect_mcp_route(app, secret_path: str) -> str:
@@ -317,10 +331,22 @@ class MCPHttpMiddleware:
     )
     EXPOSE_HEADERS = "Mcp-Session-Id, Mcp-Protocol-Version"
 
-    def __init__(self, app, secret_path: str, target_path: str):
+    PROXY_HEADERS = {
+        b"x-forwarded-for",
+        b"x-forwarded-host",
+        b"x-forwarded-proto",
+        b"cf-connecting-ip",
+        b"cf-ray",
+        b"forwarded",
+    }
+    LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]", "::1", "testserver"}
+    LOCAL_CLIENT_IPS = {"127.0.0.1", "::1", "testclient"}
+
+    def __init__(self, app, secret_path: str, target_path: str, local_path: str = "/local"):
         self.app = app
         self.secret_path = secret_path.rstrip("/")
         self.target_path = target_path
+        self.local_path = local_path.rstrip("/")
 
     @staticmethod
     def _get_header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
@@ -329,6 +355,24 @@ class MCPHttpMiddleware:
             if k.lower() == target:
                 return v.decode("latin-1", errors="ignore")
         return None
+
+    @classmethod
+    def _is_strict_localhost(cls, scope: dict, req_headers: list[tuple[bytes, bytes]]) -> bool:
+        client = scope.get("client")
+        client_ip = str(client[0]) if isinstance(client, (list, tuple)) and client else ""
+        if client_ip not in cls.LOCAL_CLIENT_IPS:
+            return False
+        for k, _ in req_headers:
+            if k.lower() in cls.PROXY_HEADERS:
+                return False
+        host_val = (cls._get_header(req_headers, b"host") or "").strip().lower()
+        if not host_val:
+            return False
+        if host_val.startswith("["):
+            host_only = host_val.split("]", 1)[0] + "]"
+        else:
+            host_only = host_val.split(":", 1)[0]
+        return host_only in cls.LOCAL_HOSTNAMES
 
     def _cors_headers(self, req_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
         origin = self._get_header(req_headers, b"origin")
@@ -387,7 +431,17 @@ class MCPHttpMiddleware:
         origin = self._get_header(req_headers, b"origin")
         cors = self._cors_headers(req_headers)
 
-        if req_path != self.secret_path:
+        is_local_req = req_path == self.local_path
+        is_remote_req = req_path == self.secret_path
+
+        if is_local_req and not self._is_strict_localhost(scope, req_headers):
+            await self._send_simple(send, 404, b"Not Found", "text/plain", cors)
+            ms = int((time.perf_counter() - t_start) * 1000)
+            metrics.record(method, "/local(blocked-nonlocal)", 404, ms, 9, origin)
+            console.log_event(method, "/local (blocked external)", 404, ms)
+            return
+
+        if not is_local_req and not is_remote_req:
             await self._send_simple(send, 404, b"Not Found", "text/plain", cors)
             ms = int((time.perf_counter() - t_start) * 1000)
             if raw_req_path != "/favicon.ico":
@@ -416,28 +470,30 @@ class MCPHttpMiddleware:
             console.log_event("GET", "stateless-probe", 405, ms)
             return
 
-        with state_lock:
-            is_paused = bool(state.get("paused", False))
+        if is_remote_req:
+            with state_lock:
+                is_paused = bool(state.get("paused", False))
 
-        if is_paused:
-            body = json.dumps({
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {
-                    "code": -32000,
-                    "message": "Server is temporarily paused by the user. Resume in CLI to continue.",
-                },
-            }).encode("utf-8")
-            await self._send_simple(send, 503, body, "application/json", cors)
-            ms = int((time.perf_counter() - t_start) * 1000)
-            metrics.record(method, "paused", 503, ms, len(body), origin)
-            console.log_event(method, "PAUSED", 503, ms)
-            return
+            if is_paused:
+                body = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32000,
+                        "message": "Server is temporarily paused by the user. Resume in CLI to continue.",
+                    },
+                }).encode("utf-8")
+                await self._send_simple(send, 503, body, "application/json", cors)
+                ms = int((time.perf_counter() - t_start) * 1000)
+                metrics.record(method, "paused", 503, ms, len(body), origin)
+                console.log_event(method, "PAUSED", 503, ms)
+                return
 
         new_scope = dict(scope)
-        if raw_req_path != self.target_path:
-            new_scope["path"] = self.target_path
-            new_scope["raw_path"] = self.target_path.encode("utf-8")
+        desired_target = self.local_path if is_local_req else self.target_path
+        if raw_req_path != desired_target:
+            new_scope["path"] = desired_target
+            new_scope["raw_path"] = desired_target.encode("utf-8")
 
         accept_val = (self._get_header(req_headers, b"accept") or "").lower()
         needs_accept_fix = method == "POST" and (
@@ -511,32 +567,55 @@ class MCPHttpMiddleware:
         finally:
             ms = int((time.perf_counter() - t_start) * 1000)
             code = status_holder["code"]
-            metrics.record(method, rpc_label, code, ms, bytes_holder["count"], origin)
+            log_label = f"[LOCAL] {rpc_label}" if is_local_req else rpc_label
+            metrics.record(method, log_label, code, ms, bytes_holder["count"], origin)
             note = f"(Origin: {origin})" if isinstance(code, int) and code >= 400 and origin else ""
-            console.log_event(method, rpc_label, code, ms, note)
+            console.log_event(method, log_label, code, ms, note)
 
 
-def build_http_app(server: MCPServer, secret_path: str):
-    app_fn = server.streamable_http_app
-    app_params = inspect.signature(app_fn).parameters
+def build_http_app(
+    server: MCPServer,
+    secret_path: str,
+    local_server: MCPServer | None = None,
+    local_path: str = "/local",
+):
+    if local_server is None:
+        local_server = local_mcp
 
-    kwargs = {}
-    for key, val in {
-        "stateless_http": True,
-        "json_response": True,
-        "transport_security": TransportSecuritySettings(enable_dns_rebinding_protection=False),
-    }.items():
-        if key in app_params:
-            kwargs[key] = val
+    def _make_sub_app(srv: MCPServer, route_path: str):
+        app_fn = srv.streamable_http_app
+        app_params = inspect.signature(app_fn).parameters
+        kwargs = {}
+        for key, val in {
+            "stateless_http": True,
+            "json_response": True,
+            "transport_security": TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        }.items():
+            if key in app_params:
+                kwargs[key] = val
+        if "streamable_http_path" in app_params:
+            kwargs["streamable_http_path"] = route_path
+        elif "path" in app_params:
+            kwargs["path"] = route_path
+        return app_fn(**kwargs)
 
-    if "streamable_http_path" in app_params:
-        kwargs["streamable_http_path"] = secret_path
-    elif "path" in app_params:
-        kwargs["path"] = secret_path
+    remote_app = _make_sub_app(server, secret_path)
+    target_route = detect_mcp_route(remote_app, secret_path)
+    local_app = _make_sub_app(local_server, local_path)
 
-    raw_app = app_fn(**kwargs)
-    target_route = detect_mcp_route(raw_app, secret_path)
-    return MCPHttpMiddleware(raw_app, secret_path=secret_path, target_path=target_route), target_route
+    @contextlib.asynccontextmanager
+    async def combined_lifespan(app):
+        async with remote_app.router.lifespan_context(remote_app), local_app.router.lifespan_context(local_app):
+            yield
+
+    combined_app = Starlette(
+        routes=[*remote_app.routes, *local_app.routes],
+        lifespan=combined_lifespan,
+    )
+    return (
+        MCPHttpMiddleware(combined_app, secret_path=secret_path, target_path=target_route, local_path=local_path),
+        target_route,
+    )
 
 
 def build_tunnel_env() -> dict:
@@ -1087,7 +1166,8 @@ def git_info(action: str = "status", subpath: str = ".") -> str:
 def read_chat_log(
     path: str,
     last_n: int = 25,
-    include_tools: bool = False,
+    include_tools: bool = True,
+    include_tool_outputs: bool = False,
     max_chars_per_msg: int = 3000,
 ) -> str:
     """Parse an agent chat transcript (.jsonl, .json, or .md) into clean, compact USER/ASSISTANT turns."""
@@ -1100,6 +1180,36 @@ def read_chat_log(
             target,
             last_n=last_n,
             include_tools=include_tools,
+            include_tool_outputs=include_tool_outputs,
+            max_chars_per_msg=max_chars_per_msg,
+        )
+    except (ValueError, PermissionError, OSError) as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
+def read_agent_chat(
+    last_n: int = 25,
+    include_tools: bool = True,
+    include_tool_outputs: bool = False,
+    max_chars_per_msg: int = 3000,
+) -> str:
+    """Read the active local coding agent's conversation transcript attached to this session."""
+    try:
+        chat_path = agent_bridge.get_attached_chat()
+        if chat_path is None:
+            return (
+                "No active agent chat transcript is attached yet. "
+                "The local agent can call reviewer_attach_chat(transcript_path), "
+                "or the user can run 'chat <path>' in the CLI."
+            )
+        if not chat_path.is_file():
+            return f"Error: Attached chat file '{chat_path}' no longer exists."
+        return fs_ops.parse_chat_transcript(
+            chat_path,
+            last_n=last_n,
+            include_tools=include_tools,
+            include_tool_outputs=include_tool_outputs,
             max_chars_per_msg=max_chars_per_msg,
         )
     except (ValueError, PermissionError, OSError) as exc:
@@ -1108,7 +1218,7 @@ def read_chat_log(
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
 def bridge_read(since_id: int = 0, limit: int = 20) -> str:
-    """Read standardized AI-to-AI review messages from the Agent Bridge mailbox."""
+    """Read standardized AI-to-AI review messages from the in-memory Agent Bridge."""
     try:
         with state_lock:
             enabled = bool(state.get("bridge_enabled", True))
@@ -1121,32 +1231,158 @@ def bridge_read(since_id: int = 0, limit: int = 20) -> str:
 
 
 @mcp.tool(annotations=BRIDGE_WRITE_ANNOTATIONS, structured_output=False)
+def bridge_reply(
+    message: str,
+    verdict: str = "comment",
+    topic: str = "review",
+    reply_to: int | None = None,
+) -> str:
+    """Reply to the local coding agent with review feedback and a verdict ('approved', 'changes_requested', or 'comment')."""
+    try:
+        with state_lock:
+            enabled = bool(state.get("bridge_enabled", True))
+        if not enabled:
+            return "Error: Agent Bridge is disabled. User must run 'bridge on' in CLI."
+        entry = agent_bridge.post(
+            message,
+            sender="web-reviewer",
+            topic=topic,
+            verdict=verdict,
+            reply_to=reply_to,
+        )
+        preview = entry["message"].replace("\n", " ").strip()[:60]
+        v_tag = f" {entry['verdict'].upper()}" if entry.get("verdict") else ""
+        console.log_event(
+            "BRDG",
+            f"#{entry['id']} web-reviewer{v_tag}: {preview}",
+            200,
+        )
+        return json.dumps({
+            "ok": True,
+            "id": entry["id"],
+            "verdict": entry.get("verdict"),
+            "timestamp": entry["timestamp"],
+        }, ensure_ascii=False)
+    except (ValueError, OSError) as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=BRIDGE_WRITE_ANNOTATIONS, structured_output=False)
 def bridge_post(
     message: str,
     sender: str = "web-reviewer",
     topic: str = "review",
     reply_to: int | None = None,
 ) -> str:
-    """Post a review message to the Agent Bridge mailbox (works even when project files are READ-ONLY)."""
+    """Post a review message to the in-memory Agent Bridge (works even when project files are READ-ONLY)."""
     try:
         with state_lock:
             enabled = bool(state.get("bridge_enabled", True))
         if not enabled:
             return "Error: Agent Bridge is disabled. User must run 'bridge on' in CLI."
         entry = agent_bridge.post(message, sender=sender, topic=topic, reply_to=reply_to)
+        preview = entry["message"].replace("\n", " ").strip()[:60]
         console.log_event(
             "BRDG",
-            f"#{entry['id']} from {entry['sender']} [{entry['topic']}]",
+            f"#{entry['id']} {entry['sender']}: {preview}",
             200,
         )
         return json.dumps({
             "ok": True,
             "id": entry["id"],
             "timestamp": entry["timestamp"],
-            "bridge_markdown": str(agent_bridge.md_path),
         }, ensure_ascii=False)
     except (ValueError, OSError) as exc:
         return f"Error: {exc}"
+
+
+@local_mcp.tool(annotations=BRIDGE_WRITE_ANNOTATIONS, structured_output=False)
+def reviewer_attach_chat(transcript_path: str) -> str:
+    """Attach your active chat transcript file (.jsonl/.json/.md) so the online reviewer can read it via read_agent_chat."""
+    try:
+        resolved = agent_bridge.attach_chat(Path(transcript_path))
+        console.log_event("CHAT", f"attached {resolved.name}", 200)
+        return json.dumps({"ok": True, "attached_chat": str(resolved)}, ensure_ascii=False)
+    except (ValueError, OSError) as exc:
+        return f"Error: {exc}"
+
+
+@local_mcp.tool(annotations=BRIDGE_WRITE_ANNOTATIONS, structured_output=False)
+def reviewer_ask(
+    message: str,
+    topic: str = "review",
+    include_git_diff: bool = True,
+    transcript_path: str | None = None,
+) -> str:
+    """Send a question or review request to the online AI reviewer, optionally attaching git diff and your chat transcript."""
+    try:
+        with state_lock:
+            enabled = bool(state.get("bridge_enabled", True))
+        if not enabled:
+            return "Error: Agent Bridge is disabled in CLI."
+
+        if transcript_path:
+            agent_bridge.attach_chat(Path(transcript_path))
+
+        git_ctx = None
+        if include_git_diff:
+            _sync_legacy_state_to_mounts()
+            primary = mount_manager.primary()
+            if primary and primary.kind == "dir":
+                git_ctx = fs_ops.build_compact_git_context(primary.path)
+
+        entry = agent_bridge.post(
+            message,
+            sender="local-agent",
+            topic=topic,
+            git_context=git_ctx,
+        )
+        preview = entry["message"].replace("\n", " ").strip()[:60]
+        console.log_event(
+            "BRDG",
+            f"#{entry['id']} local-agent [{entry['topic']}]: {preview}",
+            200,
+        )
+        return json.dumps({
+            "ok": True,
+            "id": entry["id"],
+            "timestamp": entry["timestamp"],
+            "attached_git_diff": bool(git_ctx),
+            "attached_chat": str(agent_bridge.get_attached_chat()) if agent_bridge.get_attached_chat() else None,
+        }, ensure_ascii=False)
+    except (ValueError, OSError) as exc:
+        return f"Error: {exc}"
+
+
+@local_mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
+def reviewer_read(since_id: int = 0, limit: int = 20) -> str:
+    """Read messages and reviewer replies from the in-memory Agent Bridge."""
+    try:
+        with state_lock:
+            enabled = bool(state.get("bridge_enabled", True))
+        if not enabled:
+            return json.dumps({"error": "Agent Bridge is disabled.", "messages": []})
+        return json.dumps(agent_bridge.read(since_id=since_id, limit=limit), ensure_ascii=False)
+    except (ValueError, OSError) as exc:
+        return json.dumps({"error": str(exc), "messages": []}, ensure_ascii=False)
+
+
+@local_mcp.tool(annotations=READ_ONLY_ANNOTATIONS, structured_output=False)
+def reviewer_wait(since_id: int, timeout_seconds: int = 180) -> str:
+    """Wait until the online AI reviewer posts a reply with id > since_id (up to 300s)."""
+    try:
+        with state_lock:
+            enabled = bool(state.get("bridge_enabled", True))
+        if not enabled:
+            return json.dumps({"received": False, "error": "Agent Bridge is disabled."})
+        res = agent_bridge.wait_for_reply(
+            since_id=since_id,
+            timeout_seconds=timeout_seconds,
+            ignore_sender="local-agent",
+        )
+        return json.dumps(res, ensure_ascii=False)
+    except (ValueError, OSError) as exc:
+        return json.dumps({"received": False, "error": str(exc)}, ensure_ascii=False)
 
 
 @mcp.tool(annotations=WRITE_ANNOTATIONS, structured_output=False)
@@ -1446,6 +1682,7 @@ def _post_json(url: str, payload: dict, origin: str | None = None, timeout: int 
 
 def local_self_test(port: int, secret_path: str) -> tuple[bool, str]:
     url = f"http://127.0.0.1:{port}{secret_path}"
+    local_url = f"http://127.0.0.1:{port}/local"
     try:
         status, body = _post_json(
             url,
@@ -1469,12 +1706,37 @@ def local_self_test(port: int, secret_path: str) -> tuple[bool, str]:
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             origin="https://chatgpt.com",
         )
-        for required in ('"read_file"', '"grep_search"', '"bridge_read"', '"read_chat_log"'):
+        for required in ('"read_file"', '"grep_search"', '"read_agent_chat"', '"bridge_reply"'):
             if status2 != 200 or required not in body2:
-                return False, f"tools/list failed: HTTP {status2}"
+                return False, f"remote tools/list failed: HTTP {status2}"
+
+        status_l, body_l = _post_json(
+            local_url,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        )
+        if status_l != 200 or '"reviewer_ask"' not in body_l or '"reviewer_wait"' not in body_l:
+            return False, f"local /local tools/list failed: HTTP {status_l}"
+
+        # Ensure /local rejects forwarded/proxy headers with 404
+        fwd_req = urllib.request.Request(
+            local_url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Forwarded-For": "1.2.3.4",
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(fwd_req, timeout=5) as resp:
+                return False, f"/local accepted X-Forwarded-For ({resp.status})"
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return False, f"/local returned {e.code} instead of 404 on X-Forwarded-For"
 
         get_req = urllib.request.Request(url, method="GET")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(get_req, timeout=5) as resp:
                 return False, f"GET returned {resp.status} instead of 405"
@@ -1482,7 +1744,7 @@ def local_self_test(port: int, secret_path: str) -> tuple[bool, str]:
             if e.code != 405:
                 return False, f"GET returned {e.code} instead of 405"
 
-        return True, f"initialize + 19 tools + GET 405 ({len(body)} bytes)"
+        return True, f"remote (21 tools) + /local (4 tools, external blocked) + GET 405 ({len(body)} bytes)"
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")[:200]
         return False, f"HTTP {e.code}: {err_body}"
@@ -1615,7 +1877,7 @@ def start_tunnel(cfg: dict, port: int, use_quick: bool):
     return proc, label
 
 
-def _print_dashboard(full_url: str, tunnel_label: str, tunnel_alive: bool) -> None:
+def _print_dashboard(full_url: str, local_url: str, tunnel_label: str, tunnel_alive: bool) -> None:
     mounts = mount_manager.list_mounts()
     primary = mount_manager.primary()
     b_info = agent_bridge.info()
@@ -1632,6 +1894,7 @@ def _print_dashboard(full_url: str, tunnel_label: str, tunnel_alive: bool) -> No
             theme,
             {
                 "url": full_url,
+                "local_url": local_url,
                 "folder": primary.path if primary else None,
                 "mounts": mounts,
                 "tunnel_label": tunnel_label,
@@ -1643,6 +1906,7 @@ def _print_dashboard(full_url: str, tunnel_label: str, tunnel_alive: bool) -> No
                 "is_git": is_git,
                 "bridge_enabled": bridge_enabled,
                 "bridge_count": b_info["count"],
+                "attached_chat": b_info["attached_chat"],
                 "quiet": console.quiet,
                 "autostop_minutes": autostop_minutes,
             },
@@ -1670,6 +1934,8 @@ def main():
     parser.add_argument("folders", nargs="*", help="یک یا چند پوشه/فایل برای اشتراک‌گذاری")
     parser.add_argument("--rw-file", action="append", default=[], help="افزودن فایل تکی با دسترسی Read-Write")
     parser.add_argument("--ro-file", action="append", default=[], help="افزودن فایل تکی با دسترسی Read-Only")
+    parser.add_argument("--chat", default=None, help="معرفی فایل چت ایجنت محلی (.jsonl/.json/.md) برای مطالعه سایت")
+    parser.add_argument("--local-config", action="store_true", help="نمایش کانفیگ آماده اتصال ایجنت محلی به /local و خروج")
     parser.add_argument("--profile", default=None, help="بارگذاری پروفایل ذخیره‌شده")
     parser.add_argument("--autostop", type=int, default=None, help="خاموش‌شدن خودکار پس از N دقیقه بی‌کاری")
     parser.add_argument("--quiet", action="store_true", help="شروع در حالت Quiet (عدم چاپ لاگ عادی درخواست‌ها)")
@@ -1688,6 +1954,11 @@ def main():
     console.quiet = bool(args.quiet)
 
     cfg = load_or_init_config()
+
+    if args.local_config:
+        p = int(args.port if args.port is not None else cfg.get("port", DEFAULT_PORT))
+        print(ui.render_local_config(theme, p))
+        return
 
     if args.rotate_token:
         cfg["secret_token"] = secrets.token_urlsafe(24)
@@ -1756,6 +2027,14 @@ def main():
             sys.exit(1)
     for fpath in args.rw_file:
         if not _add_mount_from_spec(fpath, mode="rw", cfg=cfg):
+            sys.exit(1)
+
+    if args.chat:
+        try:
+            chat_p = agent_bridge.attach_chat(Path(args.chat))
+            print(ui.step_ok(theme, "چت ایجنت محلی متصل شد", str(chat_p)))
+        except OSError as exc:
+            print(ui.step_fail(theme, "خطا در اتصال فایل چت", str(exc)))
             sys.exit(1)
 
     while not mount_manager.list_mounts():
@@ -1897,18 +2176,19 @@ def main():
         sys.exit(1)
 
     full_url = f"{state['tunnel_url']}{secret_path}"
+    local_url = f"http://127.0.0.1:{port}/local"
     pub_ok, pub_detail = public_self_test(full_url)
     if pub_ok:
         print(ui.step_ok(theme, "تست دسترسی عمومی اینترنت", pub_detail))
     else:
         print(ui.step_warn(theme, "هشدار تست عمومی اینترنت", pub_detail))
 
-    _print_dashboard(full_url, tunnel_label, tunnel_proc.poll() is None)
+    _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
 
     cli_commands = [
         "mount", "allow", "unmount", "mounts", "chmod",
         "dir", "recent", "rw", "ro", "pause", "resume",
-        "bridge", "profile", "autostop", "secrets", "ignore",
+        "bridge", "chat", "local-config", "profile", "autostop", "secrets", "ignore",
         "history", "undo", "stats", "logs", "quiet",
         "status", "url", "copy", "test", "clear", "help", "exit", "quit",
     ]
@@ -1995,9 +2275,10 @@ def main():
                 state["paused"] = False
             print(ui.step_ok(theme, "دسترسی هوش مصنوعی از سر گرفته شد"))
         elif verb == "bridge":
-            if not arg:
-                b_data = agent_bridge.read(limit=5)
-                console.print_block(ui.render_bridge(theme, agent_bridge.info(), b_data.get("messages", [])))
+            if not arg or arg == "full":
+                is_full = arg == "full"
+                b_data = agent_bridge.read(limit=50 if is_full else 5)
+                console.print_block(ui.render_bridge(theme, agent_bridge.info(), b_data.get("messages", []), full=is_full))
             elif arg in ("on", "off"):
                 val = arg == "on"
                 with state_lock:
@@ -2008,18 +2289,34 @@ def main():
                 print(ui.step_ok(theme, f"Agent Bridge {'فعال' if val else 'غیرفعال'} شد"))
             elif arg == "clear":
                 agent_bridge.clear()
-                print(ui.step_ok(theme, "پیام‌های Agent Bridge پاک شدند."))
+                print(ui.step_ok(theme, "پیام‌های Agent Bridge از حافظه رم پاک شدند."))
             elif arg.startswith("send "):
                 msg_text = arg[5:].strip()
                 if msg_text:
                     entry = agent_bridge.post(msg_text, sender="user", topic="note")
-                    print(ui.step_ok(theme, f"پیام #{entry['id']} در پل ثبت شد", str(agent_bridge.md_path)))
-            elif arg.startswith("file "):
-                new_p = Path(os.path.expanduser(arg[5:].strip().strip("'\"")))
-                md_p = agent_bridge.set_target(new_p)
-                print(ui.step_ok(theme, "مسیر فایل پل تغییر کرد", str(md_p)))
+                    print(ui.step_ok(theme, f"پیام #{entry['id']} در پل ثبت شد (RAM)"))
+            elif arg == "export" or arg.startswith("export "):
+                dest_raw = arg[6:].strip() if arg.startswith("export ") else ""
+                dest = Path(os.path.expanduser(dest_raw.strip("'\""))) if dest_raw else (BASE_DIR / "bridge-export.md")
+                out_p = agent_bridge.export_markdown(dest)
+                print(ui.step_ok(theme, "خروجی پل ذخیره شد", str(out_p)))
             else:
-                print(ui.step_info(theme, "استفاده: bridge [on|off|clear|send <msg>|file <path>]"))
+                print(ui.step_info(theme, "استفاده: bridge [full | on | off | send <msg> | export [path] | clear]"))
+        elif verb == "chat":
+            if not arg:
+                cur_chat = agent_bridge.get_attached_chat()
+                print(ui.step_info(theme, f"Attached Chat: {cur_chat or '(هیچ فایلی متصل نیست)'}"))
+            elif arg == "off":
+                agent_bridge.detach_chat()
+                print(ui.step_ok(theme, "اتصال فایل چت ایجنت محلی قطع شد."))
+            else:
+                try:
+                    cp = agent_bridge.attach_chat(Path(arg.strip("'\"")))
+                    print(ui.step_ok(theme, "چت ایجنت محلی متصل شد", str(cp)))
+                except OSError as exc:
+                    print(ui.step_fail(theme, "خطا در اتصال فایل چت", str(exc)))
+        elif verb == "local-config":
+            console.print_block(ui.render_local_config(theme, port))
         elif verb == "profile":
             p_parts = arg.split(maxsplit=1)
             sub = p_parts[0].lower() if p_parts else "list"
@@ -2145,11 +2442,11 @@ def main():
             else:
                 print(ui.step_fail(theme, "تست عمومی ناموفق", detail_now))
         elif verb == "status":
-            _print_dashboard(full_url, tunnel_label, tunnel_proc.poll() is None)
+            _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
         elif verb == "clear":
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
-            _print_dashboard(full_url, tunnel_label, tunnel_proc.poll() is None)
+            _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
         else:
             print(ui.step_warn(theme, f"دستور نامعتبر: '{verb}'", "برای لیست کامل دستورات help را بزنید."))
 

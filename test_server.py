@@ -3,6 +3,8 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -33,7 +35,7 @@ class MCPServerCompatibilityTests(unittest.TestCase):
         (self.root_dir / "ignored_dir" / "secret_cache.txt").write_text("cached\n", encoding="utf-8")
 
         self.orig_bridge = server.agent_bridge
-        server.agent_bridge = fs_ops.AgentBridge(Path(self.tmp_dir.name) / "bridge")
+        server.agent_bridge = fs_ops.AgentBridge()
         server.mount_manager.clear()
 
         with server.state_lock:
@@ -188,11 +190,13 @@ class MCPServerCompatibilityTests(unittest.TestCase):
                 "get_file_info",
                 "git_info",
                 "read_chat_log",
+                "read_agent_chat",
                 "bridge_read",
                 "search",
                 "fetch",
             }
             expected_rw = {
+                "bridge_reply",
                 "bridge_post",
                 "write_file",
                 "edit_file",
@@ -513,14 +517,15 @@ class MCPServerCompatibilityTests(unittest.TestCase):
 
     def test_agent_bridge_read_post_and_disable(self):
         with TestClient(self.app) as client:
-            # Even when project is strictly READ-ONLY, bridge_post works
-            p1 = json.loads(self._call_tool(client, "bridge_post", {
+            # Even when project is strictly READ-ONLY, bridge_reply & bridge_post work in RAM
+            p1 = json.loads(self._call_tool(client, "bridge_reply", {
                 "message": "Please fix line 4 in hello.txt",
-                "sender": "chatgpt-reviewer",
+                "verdict": "changes_requested",
                 "topic": "code-review",
             }))
             self.assertTrue(p1["ok"])
             self.assertEqual(p1["id"], 1)
+            self.assertEqual(p1["verdict"], "changes_requested")
 
             p2 = json.loads(self._call_tool(client, "bridge_post", {
                 "message": "Fixed!",
@@ -531,10 +536,15 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             self.assertEqual(p2["id"], 2)
 
             r_all = json.loads(self._call_tool(client, "bridge_read", {}))
+            self.assertEqual(r_all["storage"], "RAM (in-memory)")
             self.assertEqual(r_all["total_messages"], 2)
-            self.assertTrue(Path(r_all["bridge_markdown"]).is_file())
-            md_text = Path(r_all["bridge_markdown"]).read_text(encoding="utf-8")
+
+            # Explicit export works on demand
+            export_path = Path(self.tmp_dir.name) / "exported.md"
+            server.agent_bridge.export_markdown(export_path)
+            md_text = export_path.read_text(encoding="utf-8")
             self.assertIn("Please fix line 4", md_text)
+            self.assertIn("changes_requested", md_text)
             self.assertIn("reply to #1", md_text)
 
             r_since = json.loads(self._call_tool(client, "bridge_read", {"since_id": 1}))
@@ -543,8 +553,117 @@ class MCPServerCompatibilityTests(unittest.TestCase):
 
             with server.state_lock:
                 server.state["bridge_enabled"] = False
-            disabled = self._call_tool(client, "bridge_post", {"message": "test"})
+            disabled = self._call_tool(client, "bridge_reply", {"message": "test"})
             self.assertIn("disabled", disabled.lower())
+
+    def test_local_endpoint_security_and_two_way_review_flow(self):
+        # Initialize git repo in root_dir with an uncommitted change
+        subprocess.run(["git", "init"], cwd=str(self.root_dir), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.root_dir), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.root_dir), check=True)
+        subprocess.run(["git", "add", "hello.txt"], cwd=str(self.root_dir), check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.root_dir), capture_output=True, check=True)
+        (self.root_dir / "hello.txt").write_text("line1\nchanged_line2\n", encoding="utf-8")
+
+        chat_file = Path(self.tmp_dir.name) / "agent_transcript.jsonl"
+        chat_file.write_text(
+            "\n".join([
+                json.dumps({"type": "USER_INPUT", "created_at": "2026-12-05T10:00:00Z", "content": "Refactor hello.txt"}),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-05T10:00:04Z",
+                    "content": "Updated line2.",
+                    "tool_calls": [{"name": "edit_file", "result": "Edited hello.txt"}],
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        with TestClient(self.app) as client:
+            # 1. /local exposes ONLY the 4 reviewer_* tools
+            l_tools_resp = client.post(
+                "/local",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                headers={"Accept": "application/json"},
+            )
+            self.assertEqual(l_tools_resp.status_code, 200)
+            l_names = {t["name"] for t in l_tools_resp.json()["result"]["tools"]}
+            self.assertEqual(l_names, {"reviewer_ask", "reviewer_attach_chat", "reviewer_read", "reviewer_wait"})
+
+            # 2. /local blocks proxy/external requests with 404
+            blk_fwd = client.post(
+                "/local",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                headers={"Accept": "application/json", "X-Forwarded-For": "1.2.3.4"},
+            )
+            self.assertEqual(blk_fwd.status_code, 404)
+
+            blk_host = client.post(
+                "/local",
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                headers={"Accept": "application/json", "Host": "evil.ngrok-free.app"},
+            )
+            self.assertEqual(blk_host.status_code, 404)
+
+            # 3. Local agent calls reviewer_ask with transcript_path + include_git_diff
+            ask_resp = client.post(
+                "/local",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reviewer_ask",
+                        "arguments": {
+                            "message": "Please review my change to hello.txt",
+                            "topic": "review",
+                            "include_git_diff": True,
+                            "transcript_path": str(chat_file),
+                        },
+                    },
+                },
+                headers={"Accept": "application/json"},
+            )
+            self.assertEqual(ask_resp.status_code, 200)
+            ask_data = json.loads(ask_resp.json()["result"]["content"][0]["text"])
+            self.assertTrue(ask_data["ok"])
+            self.assertTrue(ask_data["attached_git_diff"])
+
+            # 4. Remote reviewer reads active agent chat (with tool names & outputs)
+            chat_out = self._call_tool(client, "read_agent_chat", {
+                "last_n": 10,
+                "include_tools": True,
+                "include_tool_outputs": True,
+            })
+            self.assertIn("Refactor hello.txt", chat_out)
+            self.assertIn("edit_file", chat_out)
+            self.assertIn("Edited hello.txt", chat_out)
+
+            # 5. Remote reviewer reads bridge and sees git diff
+            b_read = json.loads(self._call_tool(client, "bridge_read", {}))
+            self.assertIn("changed_line2", b_read["messages"][0]["git_context"])
+
+            # 6. Concurrent waiter wakes up immediately when remote reviewer replies
+            wait_result = {}
+
+            def do_wait():
+                wait_result["res"] = server.agent_bridge.wait_for_reply(
+                    since_id=ask_data["id"],
+                    timeout_seconds=5,
+                    ignore_sender="local-agent",
+                )
+
+            t = threading.Thread(target=do_wait)
+            t.start()
+            time.sleep(0.1)
+            self._call_tool(client, "bridge_reply", {
+                "message": "Looks great!",
+                "verdict": "approved",
+                "reply_to": ask_data["id"],
+            })
+            t.join(timeout=3)
+            self.assertTrue(wait_result["res"]["received"])
+            self.assertEqual(wait_result["res"]["messages"][0]["verdict"], "approved")
 
     def test_read_chat_log_antigravity_and_openai(self):
         agy_log = self.root_dir / "transcript.jsonl"
@@ -603,9 +722,10 @@ class MCPServerCompatibilityTests(unittest.TestCase):
 
     def test_ui_renders_cleanly_in_plain_mode(self):
         plain_theme = ui.Theme(force_no_color=True)
-        self.assertIn("Local Storage Sharing MCP", ui.render_banner(plain_theme, "3.0"))
+        self.assertIn("Local Storage Sharing MCP", ui.render_banner(plain_theme, "3.5"))
         self.assertIn("CONNECTED", ui.render_dashboard(plain_theme, {
             "url": "https://example.ngrok-free.app/mcp/abc",
+            "local_url": "http://127.0.0.1:8765/local",
             "folder": self.root_dir,
             "mounts": [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")],
             "tunnel_label": "ngrok",
@@ -614,11 +734,13 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             "paused": False,
             "bridge_enabled": True,
             "bridge_count": 2,
+            "attached_chat": "transcript.jsonl",
             "quiet": True,
             "autostop_minutes": 30,
         }))
         self.assertIn("Active Mounts", ui.render_mounts(plain_theme, [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")]))
-        self.assertIn("AI-to-AI Agent Bridge", ui.render_bridge(plain_theme, {"enabled": True, "md_path": "bridge.md", "count": 0}, []))
+        self.assertIn("Two-Way AI Agent Bridge", ui.render_bridge(plain_theme, {"enabled": True, "count": 0}, [], full=True))
+        self.assertIn("lss-reviewer-bridge", ui.render_local_config(plain_theme, 8765))
         self.assertIn("Saved Workspace Profiles", ui.render_profiles(plain_theme, {"work": {"mounts": []}}))
         self.assertIn("CLI Commands (v3.0)", ui.render_help(plain_theme))
         self.assertIn("Uptime:", ui.render_stats(plain_theme, server.metrics.snapshot()))

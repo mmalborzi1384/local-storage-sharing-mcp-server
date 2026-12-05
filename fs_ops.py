@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -725,74 +726,33 @@ class ChangeHistory:
 
 
 class AgentBridge:
-    """Standardized AI-to-AI mailbox storing JSONL history + auto-rendered Markdown."""
+    """Pure In-Memory AI-to-AI review bridge with live Condition wakeup (zero files on disk)."""
 
-    def __init__(self, bridge_dir: Path, md_filename: str = "bridge.md"):
+    VALID_VERDICTS = {"approved", "changes_requested", "comment"}
+
+    def __init__(self, *_args, **_kwargs):
         self._lock = threading.RLock()
-        self.bridge_dir = bridge_dir.resolve()
-        self.md_path = self.bridge_dir / md_filename
-        self.jsonl_path = self.bridge_dir / "messages.jsonl"
+        self._cond = threading.Condition(self._lock)
+        self._messages: list[dict] = []
+        self._next_id = 1
+        self._attached_chat: Path | None = None
         self.enabled = True
 
-    def set_target(self, raw_path: Path) -> Path:
-        p = raw_path.expanduser().resolve()
+    def attach_chat(self, raw_path: Path) -> Path:
+        resolved = raw_path.expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Chat transcript '{resolved}' does not exist or is not a file.")
         with self._lock:
-            if p.suffix.lower() == ".md":
-                self.bridge_dir = p.parent
-                self.md_path = p
-                self.jsonl_path = p.parent / "messages.jsonl"
-            else:
-                self.bridge_dir = p
-                self.md_path = p / "bridge.md"
-                self.jsonl_path = p / "messages.jsonl"
-            self._render_markdown_locked(self._load_messages_locked())
-            return self.md_path
+            self._attached_chat = resolved
+        return resolved
 
-    def _load_messages_locked(self) -> list[dict]:
-        if not self.jsonl_path.exists():
-            return []
-        msgs: list[dict] = []
-        try:
-            for line in self.jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        msgs.append(obj)
-                except json.JSONDecodeError:
-                    continue
-        except OSError:
-            return []
-        return msgs
+    def detach_chat(self) -> None:
+        with self._lock:
+            self._attached_chat = None
 
-    def _render_markdown_locked(self, msgs: list[dict]) -> None:
-        self.bridge_dir.mkdir(parents=True, exist_ok=True)
-        lines = [
-            "# AI Agent Communication Bridge",
-            "",
-            "> Shared mailbox between your local coding agent and online AI reviewers (ChatGPT / Claude / Gemini).",
-            "",
-        ]
-        if not msgs:
-            lines.append("*(No messages yet.)*")
-        else:
-            for m in msgs:
-                mid = m.get("id", "?")
-                ts = m.get("timestamp", "")
-                sender = m.get("sender", "unknown")
-                topic = m.get("topic", "general")
-                reply_to = m.get("reply_to")
-                reply_note = f" (reply to #{reply_to})" if reply_to else ""
-                lines.append(f"## #{mid} [{sender}] — {topic}{reply_note}")
-                lines.append(f"*{ts}*")
-                lines.append("")
-                lines.append(str(m.get("message", "")))
-                lines.append("")
-                lines.append("---")
-                lines.append("")
-        atomic_write_text(self.md_path, "\n".join(lines))
+    def get_attached_chat(self) -> Path | None:
+        with self._lock:
+            return self._attached_chat
 
     def post(
         self,
@@ -800,58 +760,140 @@ class AgentBridge:
         *,
         sender: str = "web-reviewer",
         topic: str = "review",
+        verdict: str | None = None,
         reply_to: int | None = None,
+        git_context: str | None = None,
     ) -> dict:
         clean_msg = (message or "").strip()
         if not clean_msg:
             raise ValueError("Message cannot be empty.")
 
-        with self._lock:
-            msgs = self._load_messages_locked()
-            next_id = (max((int(m.get("id", 0)) for m in msgs), default=0) + 1)
+        norm_verdict = None
+        if verdict is not None:
+            v = str(verdict).strip().lower()
+            if v in self.VALID_VERDICTS:
+                norm_verdict = v
+
+        with self._cond:
             entry = {
-                "id": next_id,
+                "id": self._next_id,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "sender": (sender or "web-reviewer").strip()[:64],
                 "topic": (topic or "review").strip()[:64],
+                "verdict": norm_verdict,
                 "reply_to": int(reply_to) if reply_to is not None else None,
                 "message": clean_msg,
+                "git_context": git_context,
             }
-            self.bridge_dir.mkdir(parents=True, exist_ok=True)
-            with self.jsonl_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            msgs.append(entry)
-            self._render_markdown_locked(msgs)
-            return entry
+            self._next_id += 1
+            self._messages.append(entry)
+            self._cond.notify_all()
+            return dict(entry)
 
     def read(self, *, since_id: int = 0, limit: int = 20) -> dict:
         with self._lock:
-            msgs = self._load_messages_locked()
-            filtered = [m for m in msgs if int(m.get("id", 0)) > int(since_id)]
+            filtered = [dict(m) for m in self._messages if int(m.get("id", 0)) > int(since_id)]
             cap = max(1, min(int(limit), 100))
             sliced = filtered[-cap:]
             return {
-                "bridge_markdown": str(self.md_path),
-                "total_messages": len(msgs),
+                "storage": "RAM (in-memory)",
+                "attached_chat": str(self._attached_chat) if self._attached_chat else None,
+                "total_messages": len(self._messages),
                 "returned": len(sliced),
                 "messages": sliced,
             }
 
+    def wait_for_reply(
+        self,
+        *,
+        since_id: int = 0,
+        timeout_seconds: int = 180,
+        ignore_sender: str | None = "local-agent",
+    ) -> dict:
+        timeout = max(1, min(int(timeout_seconds), 300))
+        deadline = time.monotonic() + timeout
+
+        def _matching_locked() -> list[dict]:
+            return [
+                dict(m)
+                for m in self._messages
+                if int(m.get("id", 0)) > int(since_id)
+                and (ignore_sender is None or m.get("sender") != ignore_sender)
+            ]
+
+        with self._cond:
+            matched = _matching_locked()
+            while not matched:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+                matched = _matching_locked()
+
+            return {
+                "received": bool(matched),
+                "timed_out": not bool(matched),
+                "total_messages": len(self._messages),
+                "messages": matched,
+            }
+
     def clear(self) -> None:
+        with self._cond:
+            self._messages.clear()
+            self._next_id = 1
+            self._cond.notify_all()
+
+    def export_markdown(self, dest_path: Path) -> Path:
+        resolved = dest_path.expanduser().resolve()
         with self._lock:
-            if self.jsonl_path.exists():
-                self.jsonl_path.unlink()
-            self._render_markdown_locked([])
+            msgs = [dict(m) for m in self._messages]
+            chat_path = self._attached_chat
+
+        lines = [
+            "# AI Agent Communication Bridge (Exported)",
+            "",
+            f"> Attached Agent Chat: `{chat_path}`" if chat_path else "> Attached Agent Chat: *(none)*",
+            "",
+        ]
+        if not msgs:
+            lines.append("*(No messages recorded.)*")
+        else:
+            for m in msgs:
+                mid = m.get("id", "?")
+                ts = m.get("timestamp", "")
+                sender = m.get("sender", "unknown")
+                topic = m.get("topic", "review")
+                verdict = m.get("verdict")
+                reply_to = m.get("reply_to")
+                verdict_note = f" | verdict: {verdict}" if verdict else ""
+                reply_note = f" (reply to #{reply_to})" if reply_to else ""
+                lines.append(f"## #{mid} [{sender}] — {topic}{verdict_note}{reply_note}")
+                lines.append(f"*{ts}*")
+                lines.append("")
+                lines.append(str(m.get("message", "")))
+                if m.get("git_context"):
+                    lines.append("")
+                    lines.append("<details><summary>Git Context</summary>")
+                    lines.append("")
+                    lines.append("```diff")
+                    lines.append(str(m["git_context"]))
+                    lines.append("```")
+                    lines.append("</details>")
+                lines.append("")
+                lines.append("---")
+                lines.append("")
+
+        atomic_write_text(resolved, "\n".join(lines))
+        return resolved
 
     def info(self) -> dict:
         with self._lock:
-            msgs = self._load_messages_locked()
             return {
                 "enabled": self.enabled,
-                "md_path": str(self.md_path),
-                "jsonl_path": str(self.jsonl_path),
-                "count": len(msgs),
-                "last_message": msgs[-1] if msgs else None,
+                "storage": "RAM (in-memory)",
+                "attached_chat": str(self._attached_chat) if self._attached_chat else None,
+                "count": len(self._messages),
+                "last_message": dict(self._messages[-1]) if self._messages else None,
             }
 
 
@@ -878,12 +920,14 @@ def parse_chat_transcript(
     target: Path,
     *,
     last_n: int = 25,
-    include_tools: bool = False,
+    include_tools: bool = True,
+    include_tool_outputs: bool = False,
     max_chars_per_msg: int = 3000,
 ) -> str:
     """Parse Antigravity/Claude/OpenAI .jsonl, .json, or .md chat transcripts into readable turns."""
     limit_turns = max(1, min(int(last_n), 200))
     char_cap = max(200, min(int(max_chars_per_msg), 20_000))
+    out_cap = min(1000, char_cap)
     suffix = target.suffix.lower()
 
     if suffix in (".md", ".txt", ".log"):
@@ -892,13 +936,28 @@ def parse_chat_transcript(
 
     turns: list[str] = []
 
-    def format_turn(idx: int, ts: str, role: str, text: str, tools: list[str] | None = None) -> str:
+    def format_turn(
+        idx: int,
+        ts: str,
+        role: str,
+        text: str,
+        tools: list[str] | None = None,
+        tool_outputs: list[str] | None = None,
+    ) -> str:
         ts_part = f" {ts[:19]}" if ts else ""
         tool_part = f" (tools: {', '.join(tools)})" if (include_tools and tools) else ""
         body = text.strip()
         if len(body) > char_cap:
             body = body[:char_cap] + "\n... [truncated]"
-        return f"[#{idx}{ts_part}] {role}{tool_part}:\n{body}"
+        out = f"[#{idx}{ts_part}] {role}{tool_part}:\n{body}"
+        if include_tool_outputs and tool_outputs:
+            for tout in tool_outputs:
+                clipped = tout.strip()
+                if len(clipped) > out_cap:
+                    clipped = clipped[:out_cap] + "... [truncated]"
+                if clipped:
+                    out += f"\n  [tool_output]: {clipped}"
+        return out
 
     raw_records: list[dict] = []
     if suffix == ".jsonl":
@@ -934,12 +993,35 @@ def parse_chat_transcript(
             role = "USER" if rec_type == "USER_INPUT" else "ASSISTANT"
             text = _extract_text_from_content(rec.get("content", ""))
             tools = []
+            t_outputs = []
             for tc in rec.get("tool_calls") or []:
                 if isinstance(tc, dict) and tc.get("name"):
                     tools.append(str(tc["name"]))
+                    if include_tool_outputs:
+                        res_val = tc.get("result") if tc.get("result") is not None else tc.get("output")
+                        if res_val is not None:
+                            t_outputs.append(f"{tc['name']}: {res_val}")
             if text or tools:
                 idx += 1
-                turns.append(format_turn(idx, str(rec.get("created_at", "")), role, text or "(tool calls only)", tools))
+                turns.append(
+                    format_turn(
+                        idx,
+                        str(rec.get("created_at", "")),
+                        role,
+                        text or "(tool calls only)",
+                        tools,
+                        t_outputs,
+                    )
+                )
+            continue
+
+        if rec_type == "TOOL_RESULT":
+            if include_tool_outputs:
+                tname = rec.get("name") or rec.get("tool_name") or "tool"
+                tcontent = _extract_text_from_content(rec.get("content") or rec.get("output") or "")
+                if tcontent.strip():
+                    idx += 1
+                    turns.append(format_turn(idx, str(rec.get("created_at", "")), f"TOOL_RESULT ({tname})", tcontent))
             continue
 
         # Format B: OpenAI / Claude / generic chat JSONL
@@ -949,13 +1031,29 @@ def parse_chat_transcript(
             role_val = rec["message"].get("role")
             content_val = rec["message"].get("content")
 
-        if isinstance(role_val, str) and role_val.lower() in ("user", "assistant", "model"):
-            text = _extract_text_from_content(content_val)
-            if text.strip():
-                idx += 1
-                norm_role = "ASSISTANT" if role_val.lower() in ("assistant", "model") else "USER"
-                ts = str(rec.get("timestamp") or rec.get("created_at") or "")
-                turns.append(format_turn(idx, ts, norm_role, text))
+        if isinstance(role_val, str):
+            rl = role_val.lower()
+            if rl in ("user", "assistant", "model"):
+                text = _extract_text_from_content(content_val)
+                tools = []
+                for tc in rec.get("tool_calls") or []:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function", {}) if isinstance(tc.get("function"), dict) else {}
+                        tname = tc.get("name") or fn.get("name")
+                        if tname:
+                            tools.append(str(tname))
+                if text.strip() or tools:
+                    idx += 1
+                    norm_role = "ASSISTANT" if rl in ("assistant", "model") else "USER"
+                    ts = str(rec.get("timestamp") or rec.get("created_at") or "")
+                    turns.append(format_turn(idx, ts, norm_role, text or "(tool calls only)", tools))
+            elif rl == "tool" and include_tool_outputs:
+                text = _extract_text_from_content(content_val)
+                if text.strip():
+                    idx += 1
+                    tname = rec.get("name") or "tool"
+                    ts = str(rec.get("timestamp") or rec.get("created_at") or "")
+                    turns.append(format_turn(idx, ts, f"TOOL_RESULT ({tname})", text))
 
     if not turns:
         return "No readable USER/ASSISTANT turns found in this transcript."
@@ -1178,3 +1276,45 @@ def run_git_info(root: Path, action: str = "status", subpath: str = ".") -> str:
     if len(output) > 40_000:
         return output[:40_000] + "\n... (truncated at 40KB)"
     return output.rstrip()
+
+
+def build_compact_git_context(root: Path, max_chars: int = 12_000) -> str | None:
+    """Return compact git status + diff for the given repo root, or None if clean / not git."""
+    if not shutil.which("git"):
+        return None
+    resolved_root = root.resolve()
+    if not (resolved_root / ".git").exists():
+        return None
+
+    try:
+        st = subprocess.run(
+            ["git", "status", "--short", "--branch"],
+            cwd=str(resolved_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        df = subprocess.run(
+            ["git", "diff", "--no-color"],
+            cwd=str(resolved_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    status_txt = (st.stdout or "").strip()
+    diff_txt = (df.stdout or "").strip()
+    if not diff_txt and len(status_txt.splitlines()) <= 1:
+        return None
+
+    parts = []
+    if status_txt:
+        parts.append(f"[git status]\n{status_txt}")
+    if diff_txt:
+        parts.append(f"[git diff]\n{diff_txt}")
+    combined = "\n\n".join(parts)
+    if len(combined) > max_chars:
+        return combined[:max_chars] + "\n... (git diff truncated)"
+    return combined
