@@ -722,6 +722,22 @@ class MCPServerCompatibilityTests(unittest.TestCase):
         self.assertEqual(mounts2[1].alias, "pnote.md")
         self.assertEqual(mounts2[1].mode, "rw")
 
+    def test_unmount_all_mounts_on_exit(self):
+        server.mount_manager.add(self.root_dir, alias="proj", mode="ro")
+        note = Path(self.tmp_dir.name) / "exit-note.md"
+        note.write_text("bye", encoding="utf-8")
+        server.mount_manager.add(note, alias="exit-note.md", mode="rw")
+
+        labels = server.unmount_all_mounts()
+
+        self.assertEqual(len(labels), 2)
+        self.assertIn("proj", labels[0])
+        self.assertIn(str(self.root_dir), labels[0])
+        self.assertEqual(server.mount_manager.list_mounts(), [])
+        with server.state_lock:
+            self.assertIsNone(server.state["root"])
+            self.assertFalse(server.state["writable"])
+
     def test_mcp_sdk_logger_silenced(self):
         import logging
         self.assertGreaterEqual(logging.getLogger("mcp.server.streamable_http").level, logging.WARNING)
@@ -746,6 +762,13 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             "autostop_minutes": 30,
         }))
         self.assertIn("Active Mounts", ui.render_mounts(plain_theme, [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")]))
+        self.assertIn("Mounts", ui.render_dashboard(plain_theme, {
+            "url": "https://example.ngrok-free.app/mcp/abc",
+            "mounts": [fs_ops.MountEntry("proj", self.root_dir, "dir", "ro")],
+            "tunnel_alive": True,
+        }))
+        self.assertIn("1 mount", ui.build_prompt(plain_theme, False, False, mount_count=1))
+        self.assertIn("2 mounts", ui.build_prompt(plain_theme, False, False, mount_count=2))
         self.assertIn("Two-Way AI Agent Bridge", ui.render_bridge(plain_theme, {"enabled": True, "count": 0}, [], full=True))
         self.assertIn("lss-reviewer-bridge", ui.render_local_config(plain_theme, 8765))
         self.assertIn("Saved Workspace Profiles", ui.render_profiles(plain_theme, {"work": {"mounts": []}}))

@@ -1,10 +1,10 @@
-# Local Storage Sharing MCP Server v3.7
+# Local Storage Sharing MCP Server v3.10
 
 سرور MCP امن، سریع و دوطرفه برای اشتراک‌گذاری **چند پوشه و فایل هم‌زمان** با هوش مصنوعی‌های آنلاین (**ChatGPT**، **Claude**، **Gemini**) و **ارتباط مستقیم با ایجنت کدنویسی محلی** بدون ساخت هیچ فایل اضافه‌ای روی دیسک.
 
 ---
 
-## ویژگی‌های کلیدی (v3.7)
+## ویژگی‌های کلیدی (v3.10)
 
 - **خواندن و مشاهده بصری فایل‌ها و اسناد (بدون نیاز به OCR / Tesseract):**
   - **استخراج متن (`read_file`، `read_multiple_files`، `fetch`، `grep_search`، `search`):** پشتیبانی از **PDF** (`.pdf`)، **Word** (`.docx`/`.doc`)، **Excel** (`.xlsx`/`.xls`)، **PowerPoint** (`.pptx`/`.ppt`)، **LibreOffice** (`.odt`/`.ods`/`.odp`)، **RTF** (`.rtf`) و **EPUB** (`.epub`) در کنار تمام فایل‌های متنی و کد UTF-8.
@@ -19,7 +19,9 @@
 - **خواندن تمیز تاریخچه چت (`read_agent_chat` و `read_chat_log`):**
   - فایل‌های `.jsonl` (Antigravity، Claude Code، OpenAI) و `.json`/`.md` را به مکالمه تمیز `USER` / `ASSISTANT` + نام ابزارها (و در صورت نیاز خروجی ابزارها) تبدیل می‌کند.
 - **پروفایل‌ها (`profile`)، خاموشی خودکار (`autostop`)، `Secret Shield`، `.gitignore`، `undo`، `pause` و `quiet on|off`.**
-- **سازگار با VPN و بدون هیچ فعالیت پس‌زمینه:** متغیرهای پروکسی فقط در ترمینال فعلی پاک می‌شوند و با `exit`، `Ctrl+C` یا بستن پنجره ترمینال، سرور و تانل فوراً بسته می‌شوند (`PR_SET_PDEATHSIG`).
+- **تانل پایدار با اتّصال مجدد خودکار (v3.8):** اگر ngrok قطع شود، `tunnel_supervisor` خودش دوباره وصل می‌شود؛ دستور `reconnect` هم اتصال دستی فوری می‌دهد. برای اجرای موقت بدون اکانت، `lss-mcp --quick` از Cloudflare Quick Tunnel استفاده می‌کند (نیازمند `cloudflared`).
+- **داشبورد و prompt تمیز (v3.9 / v3.10):** کادر width-aware بدون به‌هم‌ریختگی BiDi، نمایش همیشگی تعداد mountهای فعال در prompt (`lss-mcp [RO] [2 mounts] ❯`) و ردیف `Mounts` در داشبورد.
+- **سازگار با VPN و بدون هیچ فعالیت پس‌زمینه:** متغیرهای پروکسی فقط در ترمینال فعلی پاک می‌شوند و با `exit`، `Ctrl+C`، `SIGTERM`/`SIGHUP`، `autostop` یا بستن پنجره ترمینال، همه mountها به‌صورت خودکار جدا (unmount) شده و سرور و تانل فوراً بسته می‌شوند (`PR_SET_PDEATHSIG`).
 
 ---
 
@@ -46,6 +48,29 @@ lss-mcp --setup
 lss-mcp --local-config
 ```
 
+**اجرای موقت بدون اکانت (Cloudflare Quick Tunnel):**
+```bash
+lss-mcp --quick /path/to/project
+```
+لینک این حالت غیرثابت است و با هر اجرا عوض می‌شود؛ نیازمند نصب `cloudflared` است.
+
+### فلگ‌های پرکاربرد
+| فلگ | کاربرد |
+| --- | --- |
+| `--setup` | تنظیم یک‌باره authtoken و دامنه ثابت رایگان ngrok |
+| `--quick` | اجرای موقت با Cloudflare Quick Tunnel (بدون اکانت) |
+| `--local-config` | چاپ کانفیگ اتصال ایجنت محلی به `/local` |
+| `--profile <name>` | بارگذاری پروفایل ذخیره‌شده |
+| `--autostop <min>` | خاموشی خودکار پس از N دقیقه بی‌کاری |
+| `--quiet` | شروع بدون نمایش زنده درخواست‌ها |
+| `--port <n>` | تغییر پورت محلی |
+| `--writable` | شروع در حالت Read-Write |
+| `--ro-file` / `--rw-file` | افزودن فایل تکی با دسترسی RO/RW |
+| `--allow-secrets` | غیرفعال‌کردن Secret Shield هنگام شروع |
+| `--no-gitignore` | نادیده‌گرفتن `.gitignore` هنگام شروع |
+| `--rotate-token` | تغییر توکن مسیر `/mcp/<secret>` |
+| `--no-color` | غیرفعال‌کردن رنگ‌های ترمینال |
+
 ---
 
 ## سناریوی بازبینی زنده بین ایجنت محلی و سایت
@@ -59,7 +84,7 @@ lss-mcp --local-config
 
 ---
 
-### دستورات کلیدی داخل CLI (`lss-mcp [RO] ❯`)
+### دستورات کلیدی داخل CLI (`lss-mcp [RO] [1 mount] ❯` — تعداد mountهای فعال همیشه در prompt و داشبورد دیده می‌شود)
 - `bridge [full | on | off | send <msg> | export [path] | clear]`
 - `chat [<path> | off]` / `local-config`
 - `mount <path> [as <name>] [ro|rw]` / `allow <file> [ro|rw]` / `mounts` / `chmod <alias|n> ro|rw` / `unmount`

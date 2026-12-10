@@ -46,7 +46,7 @@ from starlette.applications import Starlette
 import fs_ops
 import ui
 
-VERSION = "3.9"
+VERSION = "3.10"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -665,6 +665,17 @@ def _is_mount_writable(mount: fs_ops.MountEntry) -> bool:
         with state_lock:
             return bool(state.get("writable", False))
     return False
+
+
+def unmount_all_mounts() -> list[str]:
+    """Detach every active mount so nothing stays shared after the server stops."""
+    mounts = mount_manager.list_mounts()
+    labels = [f"{m.alias} ({m.kind}, {m.mode.upper()}) -> {m.path}" for m in mounts]
+    mount_manager.clear()
+    with state_lock:
+        state["root"] = None
+        state["writable"] = False
+    return labels
 
 
 def resolve_safe(rel_path: str = ".", *, block_secrets: bool | None = None) -> Path:
@@ -1808,7 +1819,7 @@ def local_self_test(port: int, secret_path: str) -> tuple[bool, str]:
             if e.code != 405:
                 return False, f"GET returned {e.code} instead of 405"
 
-        return True, f"remote (21 tools) + /local (4 tools, external blocked) + GET 405 ({len(body)} bytes)"
+        return True, f"remote (22 tools) + /local (4 tools, external blocked) + GET 405 ({len(body)} bytes)"
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")[:200]
         return False, f"HTTP {e.code}: {err_body}"
@@ -2268,6 +2279,12 @@ def main():
                 return
             shutting_down["done"] = True
         ui.save_readline_history(HISTORY_FILE)
+        unmounted = unmount_all_mounts()
+        if unmounted:
+            count_label = "1 mount" if len(unmounted) == 1 else f"{len(unmounted)} mounts"
+            print(ui.step_ok(theme, f"{count_label} unmounted on exit"), flush=True)
+            for label in unmounted:
+                print(f"      {theme.style('-', theme.dim)} {label}", flush=True)
         uv_server.should_exit = True
         proc = _get_tunnel_proc()
         if proc is not None and proc.poll() is None:
@@ -2345,7 +2362,13 @@ def main():
         mounts = mount_manager.list_mounts()
         with state_lock:
             any_rw = bool(state["writable"]) or any(m.mode == "rw" for m in mounts)
-            return ui.build_prompt(theme, any_rw, state["paused"], for_readline=for_readline)
+            return ui.build_prompt(
+                theme,
+                any_rw,
+                state["paused"],
+                for_readline=for_readline,
+                mount_count=len(mounts),
+            )
 
     console.current_prompt_fn = lambda: current_prompt(for_readline=True)
     console.current_prompt_display_fn = lambda: current_prompt(for_readline=False)
@@ -2616,4 +2639,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl+C outside the prompt (e.g. during a tunnel wait or self-test): exit cleanly.
+        # atexit -> cleanup_processes() detaches all mounts and restores the terminal.
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        sys.exit(0)

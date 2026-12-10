@@ -1,6 +1,6 @@
 # AGENTS.md — Project Guide & Engineering Rules
 
-This file is the canonical onboarding guide for AI coding agents working on **Local Storage Sharing MCP Server** (currently **v3.9**).
+This file is the canonical onboarding guide for AI coding agents working on **Local Storage Sharing MCP Server** (currently **v3.10**).
 
 ---
 
@@ -16,14 +16,14 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
 
 | File | Responsibility |
 | :--- | :--- |
-| `server.py` | Entrypoint, CLI parser & interactive REPL, dual `MCPServer` Starlette ASGI app (`/mcp/<secret>` with 22 remote tools + `/local` with 4 local-agent tools), `MCPHttpMiddleware` (CORS, `OPTIONS 204`, `GET 405`, strict-localhost guard on `/local`, `5MB` body cap, `pause` `503`), `tunnel_supervisor` auto-reconnect, `termios` restore, `PR_SET_PDEATHSIG` cleanup. |
+| `server.py` | Entrypoint, CLI parser & interactive REPL, dual `MCPServer` Starlette ASGI app (`/mcp/<secret>` with 22 remote tools + `/local` with 4 local-agent tools), `MCPHttpMiddleware` (CORS, `OPTIONS 204`, `GET 405`, strict-localhost guard on `/local`, `5MB` body cap, `pause` `503`), `tunnel_supervisor` auto-reconnect, `unmount_all_mounts` on every exit path, `termios` restore, `PR_SET_PDEATHSIG` cleanup. |
 | `fs_ops.py` | `MountManager` (multi-folder + single-file `ro`/`rw`), `resolve_safe` (symlink/traversal guard), `is_secret_path` (Secret Shield), `GitIgnoreMatcher`, `AgentBridge` (RAM-only + `threading.Condition` long-poll), `parse_chat_transcript` (`.jsonl`/`.json`/`.md`), `ChangeHistory` (in-memory undo stack), `build_directory_tree`, `grep_in_workspace`, `run_git_info`, `build_compact_git_context`. |
 | `doc_reader.py` | Document text extraction & visual rendering: `.pdf` (`pdftotext` + `pypdf` fallback), `.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub` (pure Python `zipfile` + XML/HTML), `.rtf` (pure Python + `soffice` fallback), legacy `.doc`/`.xls`/`.ppt` (`soffice`), plus `view_file_visually` (`pdftoppm` / embedded images -> MCP `ImageContent` with **zero OCR/Tesseract**). |
-| `ui.py` | Zero-dependency ANSI/Unicode terminal UI: width-aware rounded dashboard (`render_dashboard`), banner, mounts, bridge, help, stats, logs, history, recent folders, `ConsoleManager` (non-clobbering live event logger), `readline` completion & history, clipboard helper. |
+| `ui.py` | Zero-dependency ANSI/Unicode terminal UI: width-aware rounded dashboard (`render_dashboard`) with live `Mounts` indicator, banner, mounts, bridge, help, stats, logs, history, recent folders, mount-count prompt badge, `ConsoleManager` (non-clobbering live event logger), `readline` completion & history, clipboard helper. |
 | `run.sh` | Launcher script (`lss-mcp` alias target): strips system proxy env vars and `exec`s `.venv/bin/python server.py "$@"`. |
 | `install.sh` | Linux / WSL2 installer: creates `.venv`, installs `requirements.txt`, downloads `ngrok` into `bin/ngrok` if missing. |
 | `requirements.txt` | Python dependencies (`mcp>=2.3.0`, `uvicorn>=0.30.0`, `pypdf>=5.0.0`). |
-| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (30 tests covering MCP protocol, CORS, `/local` security, multi-mount, Secret Shield, `.gitignore`, undo, bridge, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
+| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (31 tests covering MCP protocol, CORS, `/local` security, multi-mount, Secret Shield, `.gitignore`, undo, bridge, auto-unmount on exit, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
 
 ---
 
@@ -38,6 +38,7 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
    - Child tunnel processes (`ngrok` / `cloudflared`) must use `set_pdeathsig` (`PR_SET_PDEATHSIG`). **Important Linux caveat:** `PR_SET_PDEATHSIG` is bound to the calling OS thread; any long-lived auto-reconnecting tunnel process MUST be spawned from a persistent thread that stays alive until shutdown (like `tunnel_supervisor`), never from a short-lived thread.
 3. **Clean Terminal Exit (`Ctrl+C` / `exit`):**
    - Never call `os._exit(0)` from a `SIGINT` handler while GNU `readline` is inside `input()`. Let `SIGINT` raise `KeyboardInterrupt`, restore `orig_termios` (`termios.tcsetattr`), reset ANSI (`\033[0m\033[?25h`), and exit cleanly.
+   - Every exit path (`exit`/`quit`, `Ctrl+C`, `SIGTERM`/`SIGHUP`, autostop, `atexit`) must detach **all** mounts via `unmount_all_mounts()` and print the detached list; RAM-only mounts must never look "still shared" after shutdown.
    - Keep `ConsoleManager.log_event` using `for_readline=False` prompt rendering so `\x01`/`\x02` markers are never printed.
 4. **Pure RAM Agent Bridge (Zero Clutter):**
    - Never auto-create `bridge/`, `.md` files, or config files inside the user's shared project or agent directories. Disk export happens ONLY when the user explicitly runs `bridge export`.

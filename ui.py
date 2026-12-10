@@ -266,8 +266,11 @@ def render_dashboard(theme: Theme, info: dict) -> str:
     ]
 
     if len(mounts) <= 1:
-        f_clip = _clip(folder, max(16, val_cap - 10))
-        lines.append(row("Workspace", f"{f_clip}  [{git_badge}]"))
+        mount_count_str = "1 active" if mounts else "none — run: mount <path>"
+        lines.append(row("Mounts", theme.style(mount_count_str, theme.cyan if mounts else theme.dim)))
+        if mounts:
+            f_clip = _clip(folder, max(16, val_cap - 10))
+            lines.append(row("Workspace", f"{f_clip}  [{git_badge}]"))
     else:
         lines.append(row("Mounts", theme.style(f"{len(mounts)} active (multi-mount)", theme.cyan)))
         for idx, m in enumerate(mounts, 1):
@@ -417,10 +420,10 @@ def render_help(theme: Theme) -> str:
             ("status / clear", "نمایش داشبورد وضعیت یا پاک‌کردن صفحه"),
             ("url / copy / test", "نمایش لینک، کپی در کلیپ‌بورد و تست دسترسی اینترنتی"),
             ("help / ?", "نمایش همین راهنما"),
-            ("exit / quit / q", "خروج کامل و بستن سرور و تانل بدون فرایند پس‌زمینه"),
+            ("exit / quit / q", "خروج کامل، جداکردن خودکار همه mountها و بستن سرور و تانل بدون فرایند پس‌زمینه"),
         ]),
     ]
-    out = ["", sep, f"  {theme.style('CLI Commands (v3.9)', theme.bold, theme.bright_cyan)}"]
+    out = ["", sep, f"  {theme.style('CLI Commands (v3.10)', theme.bold, theme.bright_cyan)}"]
     for header, rows in sections:
         out.append("")
         out.append(f"  {theme.style(header, theme.bold, theme.yellow)}")
@@ -516,15 +519,27 @@ def render_recent_folders(theme: Theme, folders: list[str], current: Path | None
     return "\n".join(lines)
 
 
-def build_prompt(theme: Theme, writable: bool, paused: bool, for_readline: bool = True) -> str:
+def build_prompt(
+    theme: Theme,
+    writable: bool,
+    paused: bool,
+    for_readline: bool = True,
+    mount_count: int = 0,
+) -> str:
     def wrap(code: str) -> str:
         if not code:
             return ""
         return f"\001{code}\002" if for_readline else code
 
+    mount_tag = ""
+    if mount_count > 0:
+        mount_label = f"{mount_count} mount" if mount_count == 1 else f"{mount_count} mounts"
+        mount_tag = f"[{mount_label}]"
+
     if not theme.enabled:
         tag = "[PAUSED]" if paused else ("[RW]" if writable else "[RO]")
-        return f"lss-mcp {tag} > "
+        mounts_part = f" {mount_tag}" if mount_tag else ""
+        return f"lss-mcp {tag}{mounts_part} > "
 
     if paused:
         badge = f"{wrap(theme.bold)}{wrap(theme.bright_magenta)}[PAUSED]{wrap(theme.reset)}"
@@ -535,7 +550,8 @@ def build_prompt(theme: Theme, writable: bool, paused: bool, for_readline: bool 
 
     name = f"{wrap(theme.bold)}{wrap(theme.cyan)}lss-mcp{wrap(theme.reset)}"
     arrow = f"{wrap(theme.cyan)}❯{wrap(theme.reset)}"
-    return f"{name} {badge} {arrow} "
+    mounts_part = f"{wrap(theme.dim)}{mount_tag}{wrap(theme.reset)} " if mount_tag else ""
+    return f"{name} {badge} {mounts_part}{arrow} "
 
 
 class ConsoleManager:
