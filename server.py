@@ -42,7 +42,7 @@ from starlette.applications import Starlette
 import fs_ops
 import ui
 
-VERSION = "3.7"
+VERSION = "3.8"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -2142,43 +2142,102 @@ def main():
 
     tunnel_logs: list[str] = []
     tunnel_errors: list[str] = []
+    tunnel_lock = threading.Lock()
     tunnel_proc, tunnel_label = start_tunnel(cfg, port, use_quick)
+    tunnel_state: dict[str, object] = {"proc": tunnel_proc, "label": tunnel_label}
+    manual_reconnect_ev = threading.Event()
 
-    def watch_tunnel():
-        if not tunnel_proc.stdout:
+    def _parse_tunnel_line(clean: str, *, log_reconnect: bool = False) -> None:
+        if not clean:
             return
-        for line in tunnel_proc.stdout:
-            clean = line.strip()
-            if clean:
-                tunnel_logs.append(clean)
-                if len(tunnel_logs) > 20:
-                    tunnel_logs.pop(0)
+        tunnel_logs.append(clean)
+        if len(tunnel_logs) > 20:
+            tunnel_logs.pop(0)
 
-            if use_quick:
-                if state["tunnel_url"] is None:
-                    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", clean)
-                    if m:
-                        state["tunnel_url"] = m.group(0).rstrip("/")
-                if "Registered tunnel connection" in clean:
+        if use_quick:
+            if state["tunnel_url"] is None:
+                m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", clean)
+                if m:
+                    state["tunnel_url"] = m.group(0).rstrip("/")
+            if "Registered tunnel connection" in clean:
+                state["tunnel_ready"] = True
+        else:
+            try:
+                data = json.loads(clean)
+                if data.get("err"):
+                    tunnel_errors.append(str(data["err"]))
+                    if len(tunnel_errors) > 10:
+                        tunnel_errors.pop(0)
+                if data.get("msg") == "started tunnel" and str(data.get("url", "")).startswith("https://"):
+                    state["tunnel_url"] = data["url"].rstrip("/")
                     state["tunnel_ready"] = True
-            else:
-                try:
-                    data = json.loads(clean)
-                    if data.get("err"):
-                        tunnel_errors.append(str(data["err"]))
-                    if data.get("msg") == "started tunnel" and str(data.get("url", "")).startswith("https://"):
-                        state["tunnel_url"] = data["url"].rstrip("/")
-                        state["tunnel_ready"] = True
-                except json.JSONDecodeError:
-                    m = re.search(r"https://[a-zA-Z0-9.-]+\.ngrok[^\s\"']+", clean)
-                    if m and state["tunnel_url"] is None:
+                    if log_reconnect:
+                        console.log_event("TNNL", f"reconnected -> {state['tunnel_url']}", 200)
+            except json.JSONDecodeError:
+                m = re.search(r"https://[a-zA-Z0-9.-]+\.ngrok[^\s\"']+", clean)
+                if m:
+                    if state["tunnel_url"] is None:
                         state["tunnel_url"] = m.group(0).rstrip("/")
-                        state["tunnel_ready"] = True
+                    state["tunnel_ready"] = True
+                    if log_reconnect:
+                        console.log_event("TNNL", f"reconnected -> {state['tunnel_url']}", 200)
 
-    threading.Thread(target=watch_tunnel, daemon=True).start()
+    def _get_tunnel_proc():
+        with tunnel_lock:
+            return tunnel_state["proc"]
+
+    def _is_tunnel_alive() -> bool:
+        proc = _get_tunnel_proc()
+        return proc is not None and proc.poll() is None and bool(state.get("tunnel_ready"))
 
     shutdown_lock = threading.Lock()
     shutting_down = {"done": False}
+
+    def tunnel_supervisor():
+        backoff = 2
+        first_run = True
+        while not shutting_down["done"]:
+            proc = _get_tunnel_proc()
+            if proc is not None and proc.stdout is not None:
+                for line in proc.stdout:
+                    _parse_tunnel_line(line.strip(), log_reconnect=not first_run)
+                rc = proc.wait()
+            else:
+                rc = -1
+
+            if shutting_down["done"]:
+                break
+
+            with state_lock:
+                state["tunnel_ready"] = False
+            was_manual = manual_reconnect_ev.is_set()
+            manual_reconnect_ev.clear()
+
+            last_err = tunnel_errors[-1] if tunnel_errors else (tunnel_logs[-1] if tunnel_logs else f"exit code {rc}")
+            if not was_manual:
+                console.log_event("TNNL", f"tunnel disconnected (rc={rc}): {last_err[:100]}", 503)
+
+            if use_quick and not was_manual:
+                console.log_event("TNNL", "quick tunnel stopped; run 'reconnect' or restart lss-mcp", 503)
+                break
+
+            wait_sec = 0.5 if was_manual else backoff
+            time.sleep(wait_sec)
+            if shutting_down["done"]:
+                break
+
+            try:
+                new_proc, new_label = start_tunnel(cfg, port, use_quick)
+                with tunnel_lock:
+                    tunnel_state["proc"] = new_proc
+                    tunnel_state["label"] = new_label
+                backoff = 2
+                first_run = False
+            except Exception as exc:
+                console.log_event("TNNL", f"reconnect failed: {exc}", 503)
+                backoff = min(backoff * 2, 15)
+
+    threading.Thread(target=tunnel_supervisor, daemon=True).start()
 
     def cleanup_processes():
         with shutdown_lock:
@@ -2187,12 +2246,13 @@ def main():
             shutting_down["done"] = True
         ui.save_readline_history(HISTORY_FILE)
         uv_server.should_exit = True
-        if tunnel_proc.poll() is None:
-            tunnel_proc.terminate()
+        proc = _get_tunnel_proc()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
-                tunnel_proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                tunnel_proc.kill()
+                proc.kill()
 
     def shutdown(reason: str | None = None, *_args):
         console.prompt_active = False
@@ -2221,7 +2281,8 @@ def main():
     for _ in range(50):
         if state["tunnel_url"] and state["tunnel_ready"]:
             break
-        if tunnel_proc.poll() is not None:
+        cur_tp = _get_tunnel_proc()
+        if cur_tp is not None and cur_tp.poll() is not None:
             break
         time.sleep(0.5)
 
@@ -2243,14 +2304,14 @@ def main():
     else:
         print(ui.step_warn(theme, "هشدار تست عمومی اینترنت", pub_detail))
 
-    _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
+    _print_dashboard(full_url, local_url, tunnel_label, _is_tunnel_alive())
 
     cli_commands = [
         "mount", "allow", "unmount", "mounts", "chmod",
         "dir", "recent", "rw", "ro", "pause", "resume",
         "bridge", "chat", "local-config", "profile", "autostop", "secrets", "ignore",
         "history", "undo", "stats", "logs", "quiet",
-        "status", "url", "copy", "test", "clear", "help", "exit", "quit",
+        "reconnect", "status", "url", "copy", "test", "clear", "help", "exit", "quit",
     ]
     ui.setup_readline(cli_commands, HISTORY_FILE)
 
@@ -2501,12 +2562,27 @@ def main():
                 print(ui.step_ok(theme, "تست عمومی موفق", detail_now))
             else:
                 print(ui.step_fail(theme, "تست عمومی ناموفق", detail_now))
+        elif verb == "reconnect":
+            print(ui.step_info(theme, "در حال اتصال مجدد تانل..."))
+            manual_reconnect_ev.set()
+            cur_tp = _get_tunnel_proc()
+            if cur_tp is not None and cur_tp.poll() is None:
+                cur_tp.terminate()
+            for _ in range(30):
+                if state.get("tunnel_ready"):
+                    break
+                time.sleep(0.5)
+            if state.get("tunnel_ready"):
+                full_url = f"{state['tunnel_url']}{secret_path}"
+                print(ui.step_ok(theme, "تانل دوباره متصل شد", full_url))
+            else:
+                print(ui.step_warn(theme, "اتصال مجدد هنوز برقرار نشده؛ لاگ‌ها را بررسی کنید."))
         elif verb == "status":
-            _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
+            _print_dashboard(full_url, local_url, tunnel_label, _is_tunnel_alive())
         elif verb == "clear":
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
-            _print_dashboard(full_url, local_url, tunnel_label, tunnel_proc.poll() is None)
+            _print_dashboard(full_url, local_url, tunnel_label, _is_tunnel_alive())
         else:
             print(ui.step_warn(theme, f"دستور نامعتبر: '{verb}'", "برای لیست کامل دستورات help را بزنید."))
 
