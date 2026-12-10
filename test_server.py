@@ -749,7 +749,7 @@ class MCPServerCompatibilityTests(unittest.TestCase):
         self.assertIn("Two-Way AI Agent Bridge", ui.render_bridge(plain_theme, {"enabled": True, "count": 0}, [], full=True))
         self.assertIn("lss-reviewer-bridge", ui.render_local_config(plain_theme, 8765))
         self.assertIn("Saved Workspace Profiles", ui.render_profiles(plain_theme, {"work": {"mounts": []}}))
-        self.assertIn("CLI Commands (v3.0)", ui.render_help(plain_theme))
+        self.assertIn("CLI Commands", ui.render_help(plain_theme))
         self.assertIn("Uptime:", ui.render_stats(plain_theme, server.metrics.snapshot()))
         self.assertIn("Recent Audit Log", ui.render_logs(plain_theme, server.metrics.recent_logs()))
         self.assertIn("AI File Change History", ui.render_history(plain_theme, []))

@@ -95,6 +95,51 @@ def visible_len(text: str) -> int:
     return len(ANSI_RE.sub("", text))
 
 
+def _term_width(default: int = 76, min_w: int = 60, max_w: int = 92) -> int:
+    try:
+        cols = shutil.get_terminal_size((default + 2, 24)).columns
+    except Exception:
+        cols = default + 2
+    return max(min_w, min(cols - 2, max_w))
+
+
+def _clip(text: str, max_len: int) -> str:
+    if max_len <= 1 or len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def _box_line(inner: str, width: int, theme: Theme) -> str:
+    vlen = visible_len(inner)
+    pad = max(0, width - 2 - vlen)
+    border_l = theme.style("│", theme.dim)
+    border_r = theme.style("│", theme.dim)
+    return f"{border_l} {inner}{' ' * pad} {border_r}"
+
+
+def _box_top(title: str, right_badge: str, width: int, theme: Theme) -> str:
+    title_str = f" {title} " if title else ""
+    badge_str = f" {right_badge} " if right_badge else ""
+    used = visible_len(title_str) + visible_len(badge_str) + 2
+    dashes = max(2, width - used)
+    left_d = theme.style("╭─", theme.dim)
+    mid_d = theme.style("─" * dashes, theme.dim)
+    right_d = theme.style("─╮", theme.dim)
+    return f"{left_d}{title_str}{mid_d}{badge_str}{right_d}"
+
+
+def _box_bottom(footer: str, width: int, theme: Theme) -> str:
+    if not footer:
+        return theme.style(f"╰{'─' * width}╯", theme.dim)
+    foot_str = f" {_clip(footer, max(10, width - 6))} "
+    dashes = max(2, width - len(foot_str) - 1)
+    return (
+        theme.style("╰─", theme.dim)
+        + theme.style(foot_str, theme.dim)
+        + theme.style(f"{'─' * dashes}╯", theme.dim)
+    )
+
+
 def format_bytes(num_bytes: int) -> str:
     val = float(max(0, num_bytes))
     for unit in ("B", "KB", "MB", "GB"):
@@ -118,18 +163,16 @@ def format_duration(seconds: float) -> str:
 
 
 def render_banner(theme: Theme, version: str = "2.0") -> str:
-    title = f"Local Storage Sharing MCP  v{version}"
-    subtitle = "Universal Streamable-HTTP MCP Server (ChatGPT / Claude / Gemini)"
-    width = max(len(title), len(subtitle)) + 6
-    top = f"╭{'─' * width}╮"
-    mid1 = f"│  {theme.style(title.ljust(width - 4), theme.bold, theme.bright_cyan)}  │"
-    mid2 = f"│  {theme.style(subtitle.ljust(width - 4), theme.dim)}  │"
-    bot = f"╰{'─' * width}╯"
+    w = _term_width(default=74, min_w=56, max_w=88)
+    title = theme.style(f"Local Storage Sharing MCP  v{version}", theme.bold, theme.bright_cyan)
+    subtitle = theme.style("Streamable-HTTP MCP Server · ChatGPT / Claude / Gemini / Local Agent", theme.dim)
+    if visible_len(subtitle) > w - 4:
+        subtitle = theme.style("Streamable-HTTP MCP Server (Web AI + Local Agent)", theme.dim)
     return "\n".join([
-        theme.style(top, theme.cyan),
-        mid1,
-        mid2,
-        theme.style(bot, theme.cyan),
+        _box_top("", "", w, theme),
+        _box_line(title, w, theme),
+        _box_line(subtitle, w, theme),
+        _box_bottom("", w, theme),
     ])
 
 
@@ -157,11 +200,11 @@ def step_info(theme: Theme, text: str) -> str:
 
 
 def render_dashboard(theme: Theme, info: dict) -> str:
-    url = info.get("url", "-")
-    local_url = info.get("local_url", "-")
+    url = str(info.get("url", "-"))
+    local_url = str(info.get("local_url", "-"))
     folder = str(info.get("folder") or "-")
     mounts = info.get("mounts") or []
-    tunnel_label = info.get("tunnel_label", "-")
+    tunnel_label = str(info.get("tunnel_label", "-"))
     tunnel_alive = bool(info.get("tunnel_alive", False))
     writable = bool(info.get("writable", False))
     paused = bool(info.get("paused", False))
@@ -174,62 +217,73 @@ def render_dashboard(theme: Theme, info: dict) -> str:
     quiet = bool(info.get("quiet", False))
     autostop_minutes = int(info.get("autostop_minutes", 0))
 
+    w = _term_width(default=76, min_w=62, max_w=92)
+    val_cap = max(24, w - 18)
+
     if tunnel_alive:
-        tunnel_badge = theme.style("● CONNECTED", theme.bold, theme.bright_green)
+        tunnel_pill = theme.style("● CONNECTED", theme.bold, theme.bright_green)
     else:
-        tunnel_badge = theme.style("● STOPPED", theme.bold, theme.bright_red)
+        tunnel_pill = theme.style("● OFFLINE", theme.bold, theme.bright_red)
 
     if paused:
-        mode_badge = theme.style("⏸ PAUSED (همه درخواست‌های اینترنتی مسدود)", theme.bold, theme.bright_magenta)
+        mode_badge = theme.style("PAUSED (HTTP 503)", theme.bold, theme.bright_magenta)
     elif any(getattr(m, "mode", "ro") == "rw" for m in mounts) or writable:
-        mode_badge = theme.style("✎ READ-WRITE (نوشتن فعال)", theme.bold, theme.bright_yellow)
+        mode_badge = theme.style("READ-WRITE (RW)", theme.bold, theme.bright_yellow)
     else:
-        mode_badge = theme.style("🔒 READ-ONLY (فقط‌خواندنی امن)", theme.bold, theme.bright_green)
+        mode_badge = theme.style("READ-ONLY (RO)", theme.bold, theme.bright_green)
 
     shield_badge = theme.style("ON", theme.bright_green) if block_secrets else theme.style("OFF", theme.bright_red)
     ignore_badge = theme.style("ON", theme.bright_green) if respect_gitignore else theme.style("OFF", theme.yellow)
     bridge_badge = (
-        theme.style(f"ON ({bridge_count} msgs | RAM)", theme.bright_cyan)
+        theme.style(f"ON ({bridge_count} msgs · RAM)", theme.bright_cyan)
         if bridge_enabled
         else theme.style("OFF", theme.dim)
     )
     chat_badge = (
-        theme.style(Path(str(attached_chat)).name, theme.bright_green)
+        theme.style(_clip(Path(str(attached_chat)).name, 22), theme.bright_green)
         if attached_chat
-        else theme.style("Not attached", theme.dim)
+        else theme.style("none", theme.dim)
     )
-    quiet_badge = f"  |  Quiet: {theme.style('ON', theme.yellow)}" if quiet else ""
-    auto_badge = f"  |  Autostop: {theme.style(f'{autostop_minutes}m', theme.cyan)}" if autostop_minutes > 0 else ""
-    git_badge = theme.style("Git Repo", theme.cyan) if is_git else theme.style("No Git", theme.dim)
+    extras: list[str] = []
+    if quiet:
+        extras.append(f"Quiet: {theme.style('ON', theme.yellow)}")
+    if autostop_minutes > 0:
+        extras.append(f"Autostop: {theme.style(f'{autostop_minutes}m', theme.cyan)}")
+    extra_str = ("  ·  " + "  ·  ".join(extras)) if extras else ""
+    git_badge = theme.style("Git", theme.cyan) if is_git else theme.style("No Git", theme.dim)
 
-    sep = theme.style("─" * 72, theme.dim)
+    def row(label: str, value: str) -> str:
+        lbl = theme.style(label.ljust(12), theme.dim)
+        return _box_line(f"{lbl}  {value}", w, theme)
+
+    # Show full Remote URL without clipping if it fits, otherwise let it be clean on its own line below
     lines = [
         "",
-        sep,
-        f"  {theme.style('Remote URL:', theme.bold)}   {theme.style(url, theme.bold, theme.bright_cyan)}  {theme.style('(سایت)', theme.dim)}",
-        f"  {theme.style('Local URL:', theme.bold)}    {theme.style(local_url, theme.bright_green)}  {theme.style('(فقط ایجنت محلی)', theme.dim)}",
-        f"  {theme.style('Tunnel:', theme.bold)}       {tunnel_badge}  {theme.style('(' + tunnel_label + ')', theme.dim)}",
+        _box_top(theme.style("lss-mcp", theme.bold, theme.bright_cyan), tunnel_pill, w, theme),
+        row("Remote URL", theme.style(_clip(url, val_cap), theme.bold, theme.bright_cyan)),
+        row("Local URL", theme.style(f"{local_url}  (local agent)", theme.bright_green)),
+        row("Tunnel", theme.style(_clip(tunnel_label, val_cap), theme.dim)),
     ]
 
     if len(mounts) <= 1:
-        lines.append(
-            f"  {theme.style('Folder:', theme.bold)}       {folder}  {theme.style('[', theme.dim)}{git_badge}{theme.style(']', theme.dim)}"
-        )
+        f_clip = _clip(folder, max(16, val_cap - 10))
+        lines.append(row("Workspace", f"{f_clip}  [{git_badge}]"))
     else:
-        lines.append(f"  {theme.style('Mounts:', theme.bold)}       {len(mounts)} active mounts (multi-mount mode):")
+        lines.append(row("Mounts", theme.style(f"{len(mounts)} active (multi-mount)", theme.cyan)))
         for idx, m in enumerate(mounts, 1):
-            k_tag = "DIR " if m.kind == "dir" else "FILE"
+            k_tag = "DIR" if m.kind == "dir" else "FILE"
             m_badge = theme.style("RW", theme.bright_yellow) if m.mode == "rw" else theme.style("RO", theme.bright_green)
-            lines.append(f"    {theme.style(f'[{idx}]', theme.dim)} {theme.style(m.alias, theme.cyan)}  [{k_tag} {m_badge}]  {m.path}")
+            p_str = _clip(str(m.path), max(14, w - 34))
+            lines.append(_box_line(f"  {theme.style(f'[{idx}]', theme.dim)} {theme.style(_clip(m.alias, 14), theme.cyan)} [{k_tag} {m_badge}] {p_str}", w, theme))
 
     lines.extend([
-        f"  {theme.style('Mode:', theme.bold)}         {mode_badge}",
-        f"  {theme.style('Agent Chat:', theme.bold)}   {chat_badge}  |  {theme.style('Bridge:', theme.bold)} {bridge_badge}",
-        f"  {theme.style('Protections:', theme.bold)}  Secret Shield: {shield_badge}  |  .gitignore: {ignore_badge}{quiet_badge}{auto_badge}",
-        sep,
-        f"  {theme.style('Quick:', theme.dim)}  help | bridge [full] | chat <path> | mount | allow | rw/ro | quiet on/off | exit",
+        row("Mode", f"{mode_badge}  ·  Shield: {shield_badge}  ·  .gitignore: {ignore_badge}"),
+        row("Bridge", f"{bridge_badge}  ·  Chat: {chat_badge}{extra_str}"),
+        _box_bottom("help · bridge · mount · allow · rw/ro · reconnect · test · exit", w, theme),
         "",
     ])
+    if len(url) > val_cap:
+        lines.insert(3, f"  {theme.style('Full URL:', theme.dim)} {theme.style(url, theme.bright_cyan)}")
     return "\n".join(lines)
 
 
@@ -366,7 +420,7 @@ def render_help(theme: Theme) -> str:
             ("exit / quit / q", "خروج کامل و بستن سرور و تانل بدون فرایند پس‌زمینه"),
         ]),
     ]
-    out = ["", sep, f"  {theme.style('CLI Commands (v3.0)', theme.bold, theme.bright_cyan)}"]
+    out = ["", sep, f"  {theme.style('CLI Commands (v3.9)', theme.bold, theme.bright_cyan)}"]
     for header, rows in sections:
         out.append("")
         out.append(f"  {theme.style(header, theme.bold, theme.yellow)}")
@@ -493,6 +547,7 @@ class ConsoleManager:
         self.prompt_active = False
         self.quiet = False
         self.current_prompt_fn = lambda: "lss-mcp> "
+        self.current_prompt_display_fn = None
 
     def print_block(self, text: str) -> None:
         with self._lock:
@@ -537,7 +592,8 @@ class ConsoleManager:
                     except Exception:
                         buf = ""
                 sys.stdout.write(f"\r\033[K{line}\n")
-                prompt_text = self.current_prompt_fn()
+                prompt_fn = self.current_prompt_display_fn or self.current_prompt_fn
+                prompt_text = prompt_fn()
                 sys.stdout.write(f"{prompt_text}{buf}")
                 sys.stdout.flush()
             else:

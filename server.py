@@ -18,6 +18,10 @@ import subprocess
 import sys
 import threading
 import time
+try:
+    import termios
+except ImportError:  # pragma: no cover
+    termios = None
 import urllib.error
 import urllib.request
 from collections import deque
@@ -42,7 +46,7 @@ from starlette.applications import Starlette
 import fs_ops
 import ui
 
-VERSION = "3.8"
+VERSION = "3.9"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -2239,6 +2243,25 @@ def main():
 
     threading.Thread(target=tunnel_supervisor, daemon=True).start()
 
+    orig_termios = None
+    if termios is not None and sys.stdin.isatty():
+        try:
+            orig_termios = termios.tcgetattr(sys.stdin.fileno())
+        except Exception:
+            orig_termios = None
+
+    def restore_terminal() -> None:
+        if termios is not None and orig_termios is not None and sys.stdin.isatty():
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, orig_termios)
+            except Exception:
+                pass
+        try:
+            sys.stdout.write("\r\033[K\033[0m\033[?25h")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
     def cleanup_processes():
         with shutdown_lock:
             if shutting_down["done"]:
@@ -2253,13 +2276,14 @@ def main():
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        restore_terminal()
 
     def shutdown(reason: str | None = None, *_args):
         console.prompt_active = False
-        msg = reason or "در حال خاموش کردن سرور MCP و بستن تانل (بدون هیچ فعالیت پس‌زمینه‌ای)..."
-        print("\n" + ui.step_info(theme, msg))
         cleanup_processes()
-        os._exit(0)
+        msg = reason or "Server & tunnel stopped cleanly (zero background processes)."
+        print(ui.step_ok(theme, msg), flush=True)
+        sys.exit(0)
 
     def idle_watchdog():
         while not shutting_down["done"]:
@@ -2268,13 +2292,15 @@ def main():
                 mins = int(state.get("autostop_minutes", 0))
                 idle_sec = time.time() - float(state.get("last_activity", time.time()))
             if mins > 0 and idle_sec >= mins * 60:
-                shutdown(f"تایمر خاموشی خودکار ({mins} دقیقه بی‌کاری) فعال شد؛ سرور بسته می‌شود...")
+                console.prompt_active = False
+                cleanup_processes()
+                print("\n" + ui.step_info(theme, f"Autostop ({mins}m idle): server & tunnel stopped."), flush=True)
+                os._exit(0)
 
     threading.Thread(target=idle_watchdog, daemon=True).start()
 
     atexit.register(cleanup_processes)
     signal.signal(signal.SIGHUP, lambda *a: shutdown())
-    signal.signal(signal.SIGINT, lambda *a: shutdown())
     signal.signal(signal.SIGTERM, lambda *a: shutdown())
 
     print(ui.step_info(theme, f"در حال برقراری تانل HTTPS ({tunnel_label})..."))
@@ -2315,19 +2341,21 @@ def main():
     ]
     ui.setup_readline(cli_commands, HISTORY_FILE)
 
-    def current_prompt() -> str:
+    def current_prompt(for_readline: bool = True) -> str:
         mounts = mount_manager.list_mounts()
         with state_lock:
             any_rw = bool(state["writable"]) or any(m.mode == "rw" for m in mounts)
-            return ui.build_prompt(theme, any_rw, state["paused"], for_readline=True)
+            return ui.build_prompt(theme, any_rw, state["paused"], for_readline=for_readline)
 
-    console.current_prompt_fn = current_prompt
+    console.current_prompt_fn = lambda: current_prompt(for_readline=True)
+    console.current_prompt_display_fn = lambda: current_prompt(for_readline=False)
 
     while True:
         try:
             console.prompt_active = True
-            cmd = input(current_prompt()).strip()
+            cmd = input(current_prompt(for_readline=True)).strip()
         except (EOFError, KeyboardInterrupt):
+            print()
             shutdown()
         finally:
             console.prompt_active = False
