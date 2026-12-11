@@ -23,7 +23,7 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
 | `run.sh` | Launcher script (`lss-mcp` alias target): strips system proxy env vars and `exec`s `.venv/bin/python server.py "$@"`. |
 | `install.sh` | Linux / WSL2 installer: creates `.venv`, installs `requirements.txt`, downloads `ngrok` into `bin/ngrok` if missing. |
 | `requirements.txt` | Python dependencies (`mcp>=2.3.0`, `uvicorn>=0.30.0`, `pypdf>=5.0.0`). |
-| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (33 tests covering MCP protocol, CORS, `/local` security, multi-mount, nested unmount/exclude, Secret Shield, `.gitignore`, undo, bridge, auto-unmount on exit, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
+| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (34 tests covering MCP protocol, CORS, `/local` security, multi-mount, nested unmount/exclude, space-safe CLI path handling, Secret Shield, `.gitignore`, undo, bridge, auto-unmount on exit, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
 
 ---
 
@@ -57,6 +57,10 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
 10. **Nested Unmount (`unmount <alias|n> <subpath>`) Must Stay Consistent:**
     - Per-mount `excluded` paths are enforced in `MountManager.resolve` (via `_assert_visible`) **and** pruned in every directory walker: `list_files`, `get_directory_tree`, `search_files`, `grep_search`, and `search`.
     - Never hide an excluded path in listings only, or block it only in `resolve`; a path is either fully inaccessible (read/write/list/search/tree) or not excluded at all. Keep `to_profile_dicts`/`load_profile_dicts` round-tripping `excluded`.
+11. **CLI Path Arguments Must Never Be Split on Raw Whitespace:**
+    - All REPL path inputs go through `_split_cli_tokens` / `_cli_path` / `_parse_mount_command` / `_resolve_cli_target` in `server.py` (shlex-based), so spaces, quotes (`"a b"`), and backslash escapes (`a\ b`) work everywhere.
+    - `unmount`/`include` accept an alias, a numeric index, `alias/sub`, or any absolute/relative path; do not regress to `arg.split(maxsplit=1)`.
+    - `ui.setup_readline` escapes spaces/backslashes in completions to match this tokenizer.
 
 ---
 

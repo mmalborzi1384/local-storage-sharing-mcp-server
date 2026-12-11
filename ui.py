@@ -402,8 +402,8 @@ def render_help(theme: Theme) -> str:
             ("allow <file> [ro|rw]", "دسترسی تکی به یک فایل خاص (پیش‌فرض ro یا rw)"),
             ("mounts", "نمایش لیست کامل پوشه‌ها و فایل‌های متصل"),
             ("chmod <alias|n> ro|rw", "تغییر مجوز فقط یک mount خاص"),
-            ("unmount <alias|n> [subpath]", "جدا کردن کل mount یا unmount یک پوشه/فایل داخل آن"),
-            ("include <alias|n> <subpath>", "برگرداندن دسترسی به زیرمسیری که unmount شده بود"),
+            ("unmount <alias|n|path> [subpath]", "جدا کردن کل mount یا unmount یک پوشه/فایل داخل آن"),
+            ("include <alias|n|path> <subpath>", "برگرداندن دسترسی به زیرمسیری که unmount شده بود"),
             ("dir <path|n>", "تغییر پوشه اصلی با مسیر یا شماره از لیست recent"),
             ("recent", "نمایش ۱۰ پوشه اخیر برای جابه‌جایی سریع"),
             ("rw [alias|all] / ro [alias]", "تغییر حالت به Read-Write یا Read-Only"),
@@ -441,6 +441,13 @@ def render_help(theme: Theme) -> str:
         out.append(f"  {theme.style(header, theme.bold, theme.yellow)}")
         for cmd, desc in rows:
             out.append(f"    {theme.style(cmd.ljust(28), theme.bright_cyan)} {desc}")
+    tip_mount_esc = theme.style("mount /x/my\\ folder", theme.bright_cyan)
+    tip_unmount_esc = theme.style("unmount project sub\\ folder", theme.bright_cyan)
+    or_word = theme.style("or", theme.dim)
+    out.append("")
+    out.append(f"  {theme.style('Tip:', theme.bold)} {theme.style('paths with spaces work — quote them or escape the space:', theme.dim)}")
+    out.append(f"    {theme.style('mount \"/x/my folder\"', theme.bright_cyan)}  {or_word}  {tip_mount_esc}")
+    out.append(f"    {theme.style('unmount project \"sub folder\"', theme.bright_cyan)}  {or_word}  {tip_unmount_esc}")
     out.extend([sep, ""])
     return "\n".join(out)
 
@@ -628,6 +635,11 @@ class ConsoleManager:
                 print(line, flush=True)
 
 
+def _escape_completion(text: str) -> str:
+    """Escape backslashes/spaces so readline inserts a shell-safe single word."""
+    return text.replace("\\", "\\\\").replace(" ", "\\ ")
+
+
 def setup_readline(commands: list[str], history_file: Path) -> None:
     if readline is None or not sys.stdin.isatty():
         return
@@ -645,6 +657,7 @@ def setup_readline(commands: list[str], history_file: Path) -> None:
 
         if any(stripped.startswith(p) for p in ("dir ", "mount ", "allow ", "chat ")):
             cmd_prefix, _, partial = stripped.partition(" ")
+            partial = partial.replace("\\ ", " ").replace("\\\\", "\\")
             expanded = os.path.expanduser(partial)
             parent = os.path.dirname(expanded) or "."
             prefix = os.path.basename(expanded)
@@ -656,7 +669,7 @@ def setup_readline(commands: list[str], history_file: Path) -> None:
                         if cmd_prefix == "dir" and not entry.is_dir():
                             continue
                         joined = os.path.join(raw_parent, entry.name) if raw_parent else entry.name
-                        candidates.append(joined + ("/" if entry.is_dir() else ""))
+                        candidates.append(_escape_completion(joined) + ("/" if entry.is_dir() else ""))
                 candidates.sort()
                 return candidates[state_idx] if state_idx < len(candidates) else None
             except OSError:

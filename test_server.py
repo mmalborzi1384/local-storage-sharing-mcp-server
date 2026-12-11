@@ -795,6 +795,56 @@ class MCPServerCompatibilityTests(unittest.TestCase):
             self.assertTrue(server.mount_manager.include("project", "sub")[0])
             self.assertIn("nested.py", self._call_tool(client, "list_files", {"subpath": "sub"}))
 
+    def test_paths_with_spaces_in_cli_and_exclude(self):
+        space_dir = self.root_dir / "space dir"
+        space_dir.mkdir()
+        (space_dir / "nested file.py").write_text("def spaced():\n    return 1\n", encoding="utf-8")
+        (self.root_dir / "note with space.txt").write_text("spaced content\n", encoding="utf-8")
+
+        # Tokenizer/target resolver: quotes, escaped spaces, alias+subpath, absolute path, index.
+        self.assertEqual(server._cli_path('"/tmp/my folder"'), "/tmp/my folder")
+        self.assertEqual(server._cli_path("/tmp/my\\ folder"), "/tmp/my folder")
+        self.assertEqual(
+            server._parse_mount_command('"/tmp/my folder" as myproj rw'),
+            ("/tmp/my folder", "myproj", "rw"),
+        )
+        # A path literally named "ro"/"rw" must not lose its last segment.
+        self.assertEqual(server._parse_mount_command("/tmp/some/ro"), ("/tmp/some/ro", None, "ro"))
+
+        server.mount_manager.clear()
+        server.mount_manager.add(self.root_dir, alias="project", mode="rw")
+
+        mount, sub, err = server._resolve_cli_target("project space dir")
+        self.assertEqual((mount.alias, sub, err), ("project", "space dir", ""))
+        mount, sub, err = server._resolve_cli_target('project "space dir"')
+        self.assertEqual((mount.alias, sub, err), ("project", "space dir", ""))
+        mount, sub, err = server._resolve_cli_target("1 space dir")
+        self.assertEqual((mount.alias, sub, err), ("project", "space dir", ""))
+        mount, sub, err = server._resolve_cli_target(str(space_dir))
+        self.assertEqual((mount.alias, sub, err), ("project", "space dir", ""))
+        mount, sub, err = server._resolve_cli_target(str(self.root_dir / "note with space.txt"))
+        self.assertEqual((mount.alias, sub, err), ("project", "note with space.txt", ""))
+        self.assertEqual(server._resolve_cli_target("missing thing")[2] != "", True)
+
+        # Excluding a folder and a file whose names contain spaces.
+        self.assertTrue(server.mount_manager.exclude("project", "space dir")[0])
+        self.assertTrue(server.mount_manager.exclude("project", "note with space.txt")[0])
+        with self.assertRaises(PermissionError):
+            server.mount_manager.resolve("space dir/nested file.py")
+        with self.assertRaises(PermissionError):
+            server.mount_manager.resolve("note with space.txt")
+
+        with TestClient(self.app) as client:
+            listing = self._call_tool(client, "list_files", {"subpath": ".", "recursive": True})
+            self.assertNotIn("space dir/nested file.py", listing)
+            self.assertNotIn("note with space.txt", listing)
+            read = self._call_tool(client, "read_file", {"path": "note with space.txt"})
+            self.assertTrue(read.startswith("Error:"), read)
+
+        self.assertTrue(server.mount_manager.include("project", "space dir")[0])
+        self.assertTrue(server.mount_manager.include("project", "note with space.txt")[0])
+        self.assertIsNotNone(server.mount_manager.resolve("space dir/nested file.py")[1])
+
     def test_unmount_all_mounts_on_exit(self):
         server.mount_manager.add(self.root_dir, alias="proj", mode="ro")
         note = Path(self.tmp_dir.name) / "exit-note.md"

@@ -17,13 +17,15 @@
 - **اشتراک‌گذاری هم‌زمان چند پوشه و فایل تکی (`Multi-Mount` + `ro`/`rw` مجزا):**
   - `mount`، `allow`، `chmod`، `unmount` یا `--ro-file` / `--rw-file`.
 - **Unmount زیرمسیر داخل یک mount (v3.11):**
-  - `unmount <alias|n> <subpath>` یک پوشه یا فایل داخل mount را از دسترس همه ابزارها خارج می‌کند: خواندن/نوشتن/ویرایش، `list_files`، `get_directory_tree`، `search_files`، `grep_search` و `search`.
-  - `include <alias|n> <subpath>` دسترسی را برمی‌گرداند؛ تعداد مسیرهای جدا‌شده در `mounts` و داشبورد با `N excluded` نشان داده می‌شود.
+  - `unmount <alias|n|path> [subpath]` یک پوشه یا فایل داخل mount را از دسترس همه ابزارها خارج می‌کند: خواندن/نوشتن/ویرایش، `list_files`، `get_directory_tree`، `search_files`، `grep_search` و `search`.
+  - `include <alias|n|path> <subpath>` دسترسی را برمی‌گرداند؛ تعداد مسیرهای جدا‌شده در `mounts` و داشبورد با `N excluded` نشان داده می‌شود.
+  - **مسیرهای دارای فاصله:** هم با کوتیشن و هم با بک‌اسلش کار می‌کنند: `unmount project "sub folder"` یا `unmount project sub\ folder` یا `unmount "/home/me/my folder/file.txt"`. همین قاعده برای `mount`، `allow`، `dir`، `chat` و `bridge export` هم اعمال می‌شود.
 - **خواندن تمیز تاریخچه چت (`read_agent_chat` و `read_chat_log`):**
   - فایل‌های `.jsonl` (Antigravity، Claude Code، OpenAI) و `.json`/`.md` را به مکالمه تمیز `USER` / `ASSISTANT` + نام ابزارها (و در صورت نیاز خروجی ابزارها) تبدیل می‌کند.
 - **پروفایل‌ها (`profile`)، خاموشی خودکار (`autostop`)، `Secret Shield`، `.gitignore`، `undo`، `pause` و `quiet on|off`.**
 - **تانل پایدار با اتّصال مجدد خودکار (v3.8):** اگر ngrok قطع شود، `tunnel_supervisor` خودش دوباره وصل می‌شود؛ دستور `reconnect` هم اتصال دستی فوری می‌دهد. برای اجرای موقت بدون اکانت، `lss-mcp --quick` از Cloudflare Quick Tunnel استفاده می‌کند (نیازمند `cloudflared`).
 - **داشبورد و prompt تمیز (v3.9 / v3.10):** کادر width-aware بدون به‌هم‌ریختگی BiDi، نمایش همیشگی تعداد mountهای فعال در prompt (`lss-mcp [RO] [2 mounts] ❯`) و ردیف `Mounts` در داشبورد.
+- **مسیرهای دارای فاصله (v3.11):** همه‌ی ورودی‌های مسیر در CLI با tokenizer شِل‌مانند (`shlex`) خوانده می‌شوند؛ کوتیشن (`"my folder"`) و بک‌اسلش (`my\ folder`) هر دو پشتیبانی می‌شوند و Tab-completion هم فاصله‌ها را escape می‌کند.
 - **سازگار با VPN و بدون هیچ فعالیت پس‌زمینه:** متغیرهای پروکسی فقط در ترمینال فعلی پاک می‌شوند و با `exit`، `Ctrl+C`، `SIGTERM`/`SIGHUP`، `autostop` یا بستن پنجره ترمینال، همه mountها به‌صورت خودکار جدا (unmount) شده و سرور و تانل فوراً بسته می‌شوند (`PR_SET_PDEATHSIG`).
 
 ---
@@ -91,7 +93,7 @@ lss-mcp --quick /path/to/project
 - `bridge [full | on | off | send <msg> | export [path] | clear]`
 - `chat [<path> | off]` / `local-config`
 - `mount <path> [as <name>] [ro|rw]` / `allow <file> [ro|rw]` / `mounts` / `chmod <alias|n> ro|rw`
-- `unmount <alias|n> [subpath]` / `include <alias|n> <subpath>`
+- `unmount <alias|n|path> [subpath]` / `include <alias|n|path> <subpath>` (مسیرهای دارای فاصله: `unmount project "sub folder"` یا `unmount project sub\ folder`)
 - `profile list|save <name>|load <name>|delete <name>` / `autostop <minutes|off>`
 - `quiet on|off` / `rw` / `ro` / `pause` / `resume` / `secrets on|off` / `ignore on|off`
 - `history` / `undo` / `stats` / `logs` / `copy` / `test` / `status` / `help` / `exit`

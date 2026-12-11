@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -2013,18 +2014,80 @@ def _print_dashboard(full_url: str, local_url: str, tunnel_label: str, tunnel_al
     )
 
 
+def _split_cli_tokens(arg: str) -> list[str]:
+    """Quote/escape-aware tokenizer for CLI path arguments (spaces, 'as', ro/rw)."""
+    try:
+        return shlex.split(arg or "", posix=True)
+    except ValueError:
+        return (arg or "").split()
+
+
+def _cli_path(arg: str) -> str:
+    """Normalize a CLI path argument, supporting quotes and backslash-escaped spaces."""
+    return " ".join(_split_cli_tokens(arg))
+
+
 def _parse_mount_command(arg: str) -> tuple[str, str | None, str]:
-    tokens = arg.split()
+    tokens = _split_cli_tokens(arg)
     if not tokens:
         return "", None, "ro"
     mode = "ro"
-    alias = None
-    if tokens[-1].lower() in ("ro", "rw"):
+    if len(tokens) > 1 and tokens[-1].lower() in ("ro", "rw"):
         mode = tokens.pop().lower()
+    alias = None
     if len(tokens) >= 3 and tokens[-2].lower() == "as":
         alias = tokens.pop()
         tokens.pop()  # remove 'as'
     return " ".join(tokens), alias, mode
+
+
+def _resolve_cli_target(arg: str) -> tuple[fs_ops.MountEntry | None, str | None, str]:
+    """Resolve a CLI target into (mount, subpath, error).
+
+    Accepts an alias, an alias + subpath (spaces allowed), a mount-relative path,
+    or an absolute/relative filesystem path inside a mount. subpath=None means the
+    mount root itself.
+    """
+    tokens = _split_cli_tokens(arg)
+    if not tokens:
+        return None, None, "هدف خالی است."
+    mounts = mount_manager.list_mounts()
+
+    def _find_mount(token: str) -> fs_ops.MountEntry | None:
+        if token.isdigit():
+            idx = int(token) - 1
+            return mounts[idx] if 0 <= idx < len(mounts) else None
+        for m in mounts:
+            if m.alias == token:
+                return m
+        return None
+
+    first_mount = _find_mount(tokens[0])
+    if first_mount is not None:
+        return first_mount, (" ".join(tokens[1:]) or None), ""
+
+    text = " ".join(tokens)
+    if "/" in text:
+        first, _, rest = text.partition("/")
+        slash_mount = _find_mount(first)
+        if slash_mount is not None and rest:
+            return slash_mount, rest, ""
+
+    expanded = Path(os.path.expanduser(text))
+    looks_path = text.startswith(("/", "~", "./", "../")) or expanded.exists()
+    if looks_path:
+        try:
+            resolved = expanded.resolve()
+        except OSError:
+            return None, None, f"مسیر '{text}' قابل خواندن نیست."
+        for m in mounts:
+            if resolved == m.path:
+                return m, None, ""
+            if m.kind == "dir" and resolved.is_relative_to(m.path):
+                return m, resolved.relative_to(m.path).as_posix(), ""
+        return None, None, f"'{text}' داخل هیچ mount فعالی نیست."
+
+    return None, None, f"mount یا مسیر '{text}' پیدا نشد."
 
 
 def main():
@@ -2139,7 +2202,7 @@ def main():
     while not mount_manager.list_mounts():
         user_path = input("مسیر پوشه یا فایل موردنظر را وارد کنید (مثلاً . برای پوشه فعلی): ").strip()
         if user_path:
-            _add_mount_from_spec(user_path, mode=default_mode, cfg=cfg)
+            _add_mount_from_spec(_cli_path(user_path), mode=default_mode, cfg=cfg)
 
     port = int(args.port if args.port is not None else cfg.get("port", DEFAULT_PORT))
     port_ok, port_err = check_port_available(port)
@@ -2435,27 +2498,34 @@ def main():
                 _add_mount_from_spec(m_path, alias=m_alias, mode=m_mode, cfg=cfg)
         elif verb == "unmount":
             if not arg:
-                print(ui.step_info(theme, "استفاده: unmount <alias|شماره> [subpath]"))
+                print(ui.step_info(theme, "استفاده: unmount <alias|شماره|مسیر> [subpath]"))
             else:
-                u_parts = arg.split(maxsplit=1)
-                if len(u_parts) == 2:
-                    ok_rm, msg_rm = mount_manager.exclude(u_parts[0], u_parts[1])
-                    print(ui.step_ok(theme, msg_rm) if ok_rm else ui.step_warn(theme, msg_rm))
-                else:
-                    ok_rm, msg_rm = mount_manager.remove(arg)
+                target_mount, target_sub, target_err = _resolve_cli_target(arg)
+                if target_mount is None:
+                    print(ui.step_warn(theme, target_err or "هدف پیدا نشد."))
+                elif target_sub is None:
+                    ok_rm, msg_rm = mount_manager.remove(target_mount.alias)
                     primary = mount_manager.primary()
                     with state_lock:
                         state["root"] = primary.path if primary else None
                     print(ui.step_ok(theme, msg_rm) if ok_rm else ui.step_warn(theme, msg_rm))
+                else:
+                    ok_ex, msg_ex = mount_manager.exclude(target_mount.alias, target_sub)
+                    print(ui.step_ok(theme, msg_ex) if ok_ex else ui.step_warn(theme, msg_ex))
         elif verb in ("include", "restore"):
-            i_parts = arg.split(maxsplit=1)
-            if len(i_parts) != 2:
-                print(ui.step_info(theme, "استفاده: include <alias|شماره> <subpath>"))
+            if not arg:
+                print(ui.step_info(theme, "استفاده: include <alias|شماره|مسیر>/<subpath>"))
             else:
-                ok_inc, msg_inc = mount_manager.include(i_parts[0], i_parts[1])
-                print(ui.step_ok(theme, msg_inc) if ok_inc else ui.step_warn(theme, msg_inc))
+                target_mount, target_sub, target_err = _resolve_cli_target(arg)
+                if target_mount is None:
+                    print(ui.step_warn(theme, target_err or "هدف پیدا نشد."))
+                elif target_sub is None:
+                    print(ui.step_warn(theme, "برای include باید یک زیرمسیر مشخص کنید (مثلاً include project src)."))
+                else:
+                    ok_inc, msg_inc = mount_manager.include(target_mount.alias, target_sub)
+                    print(ui.step_ok(theme, msg_inc) if ok_inc else ui.step_warn(theme, msg_inc))
         elif verb == "chmod":
-            c_parts = arg.split()
+            c_parts = _split_cli_tokens(arg)
             if len(c_parts) != 2 or c_parts[1].lower() not in ("ro", "rw"):
                 print(ui.step_info(theme, "استفاده: chmod <alias|شماره> <ro|rw>"))
             else:
@@ -2504,8 +2574,8 @@ def main():
                     entry = agent_bridge.post(msg_text, sender="user", topic="note")
                     print(ui.step_ok(theme, f"پیام #{entry['id']} در پل ثبت شد (RAM)"))
             elif arg == "export" or arg.startswith("export "):
-                dest_raw = arg[6:].strip() if arg.startswith("export ") else ""
-                dest = Path(os.path.expanduser(dest_raw.strip("'\""))) if dest_raw else (BASE_DIR / "bridge-export.md")
+                dest_raw = _cli_path(arg[6:]) if arg.startswith("export ") else ""
+                dest = Path(os.path.expanduser(dest_raw)) if dest_raw else (BASE_DIR / "bridge-export.md")
                 out_p = agent_bridge.export_markdown(dest)
                 print(ui.step_ok(theme, "خروجی پل ذخیره شد", str(out_p)))
             else:
@@ -2519,7 +2589,7 @@ def main():
                 print(ui.step_ok(theme, "اتصال فایل چت ایجنت محلی قطع شد."))
             else:
                 try:
-                    cp = agent_bridge.attach_chat(Path(arg.strip("'\"")))
+                    cp = agent_bridge.attach_chat(Path(_cli_path(arg)))
                     print(ui.step_ok(theme, "چت ایجنت محلی متصل شد", str(cp)))
                 except OSError as exc:
                     print(ui.step_fail(theme, "خطا در اتصال فایل چت", str(exc)))
@@ -2614,7 +2684,7 @@ def main():
                 else:
                     print(ui.step_fail(theme, f"شماره {arg} در لیست پوشه‌های اخیر نیست."))
             else:
-                set_shared_folder(arg, cfg)
+                set_shared_folder(_cli_path(arg), cfg)
         elif verb == "history":
             console.print_block(ui.render_history(theme, change_history.list_entries()))
         elif verb == "undo":
