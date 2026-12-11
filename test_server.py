@@ -722,6 +722,79 @@ class MCPServerCompatibilityTests(unittest.TestCase):
         self.assertEqual(mounts2[1].alias, "pnote.md")
         self.assertEqual(mounts2[1].mode, "rw")
 
+    def test_nested_unmount_exclude_include_and_profile(self):
+        server.mount_manager.clear()
+        server.mount_manager.add(self.root_dir, alias="project", mode="rw")
+
+        ok, msg = server.mount_manager.exclude("project", "sub")
+        self.assertTrue(ok, msg)
+        with self.assertRaises(PermissionError):
+            server.mount_manager.resolve("project/sub/nested.py")
+        with self.assertRaises(PermissionError):
+            server.mount_manager.resolve(str(self.root_dir / "sub" / "nested.py"))
+
+        _, sibling = server.mount_manager.resolve("project/hello.txt")
+        self.assertEqual(sibling.name, "hello.txt")
+
+        ok, msg = server.mount_manager.exclude("project", "hello.txt")
+        self.assertTrue(ok, msg)
+        with self.assertRaises(PermissionError):
+            server.mount_manager.resolve("hello.txt")
+
+        saved = server.mount_manager.to_profile_dicts()
+        self.assertEqual(saved[0]["excluded"], ["hello.txt", "sub"])
+        restored = fs_ops.MountManager()
+        self.assertEqual(restored.load_profile_dicts(saved), [])
+        self.assertEqual(restored.list_mounts()[0].excluded, ["hello.txt", "sub"])
+
+        ok, msg = server.mount_manager.include("project", "sub")
+        self.assertTrue(ok, msg)
+        self.assertTrue(str(server.mount_manager.resolve("project/sub/nested.py")[1]).endswith("nested.py"))
+        self.assertFalse(server.mount_manager.include("project", "sub")[0])
+
+        single = Path(self.tmp_dir.name) / "single.md"
+        single.write_text("x", encoding="utf-8")
+        server.mount_manager.add(single, alias="single.md", mode="ro")
+        self.assertFalse(server.mount_manager.exclude("single.md", "x")[0])
+
+    def test_nested_unmount_hides_from_tools_and_blocks_write(self):
+        server.mount_manager.clear()
+        server.mount_manager.add(self.root_dir, alias="project", mode="rw")
+        self.assertTrue(server.mount_manager.exclude("project", "sub")[0])
+        self.assertTrue(server.mount_manager.exclude("project", "hello.txt")[0])
+
+        with TestClient(self.app) as client:
+            listing = self._call_tool(client, "list_files", {"subpath": ".", "recursive": True})
+            self.assertNotIn("sub/nested.py", listing)
+            self.assertIn("bin.dat", listing)
+
+            nonrec = self._call_tool(client, "list_files", {"subpath": "."})
+            self.assertNotIn("hello.txt", nonrec)
+
+            tree = self._call_tool(client, "get_directory_tree", {"subpath": "."})
+            self.assertNotIn("nested.py", tree)
+
+            files = self._call_tool(client, "search_files", {"pattern": "*.py"})
+            self.assertNotIn("nested.py", files)
+
+            grep = self._call_tool(client, "grep_search", {"query": "greet"})
+            self.assertNotIn("nested.py", grep)
+
+            search = json.loads(self._call_tool(client, "search", {"query": "hello"}))
+            self.assertEqual(search["results"], [])
+
+            read = self._call_tool(client, "read_file", {"path": "hello.txt"})
+            self.assertTrue(read.startswith("Error:"), read)
+            read_sub = self._call_tool(client, "read_file", {"path": "sub/nested.py"})
+            self.assertTrue(read_sub.startswith("Error:"), read_sub)
+
+            write = self._call_tool(client, "write_file", {"path": "sub/new.txt", "content": "x"})
+            self.assertTrue(write.startswith("Error:"), write)
+            self.assertFalse((self.root_dir / "sub" / "new.txt").exists())
+
+            self.assertTrue(server.mount_manager.include("project", "sub")[0])
+            self.assertIn("nested.py", self._call_tool(client, "list_files", {"subpath": "sub"}))
+
     def test_unmount_all_mounts_on_exit(self):
         server.mount_manager.add(self.root_dir, alias="proj", mode="ro")
         note = Path(self.tmp_dir.name) / "exit-note.md"

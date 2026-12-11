@@ -266,7 +266,11 @@ def render_dashboard(theme: Theme, info: dict) -> str:
     ]
 
     if len(mounts) <= 1:
-        mount_count_str = "1 active" if mounts else "none — run: mount <path>"
+        if mounts:
+            excl_n = len(getattr(mounts[0], "excluded", []) or [])
+            mount_count_str = f"1 active  ·  {excl_n} unmounted" if excl_n else "1 active"
+        else:
+            mount_count_str = "none — run: mount <path>"
         lines.append(row("Mounts", theme.style(mount_count_str, theme.cyan if mounts else theme.dim)))
         if mounts:
             f_clip = _clip(folder, max(16, val_cap - 10))
@@ -276,8 +280,10 @@ def render_dashboard(theme: Theme, info: dict) -> str:
         for idx, m in enumerate(mounts, 1):
             k_tag = "DIR" if m.kind == "dir" else "FILE"
             m_badge = theme.style("RW", theme.bright_yellow) if m.mode == "rw" else theme.style("RO", theme.bright_green)
-            p_str = _clip(str(m.path), max(14, w - 34))
-            lines.append(_box_line(f"  {theme.style(f'[{idx}]', theme.dim)} {theme.style(_clip(m.alias, 14), theme.cyan)} [{k_tag} {m_badge}] {p_str}", w, theme))
+            excl_n = len(getattr(m, "excluded", []) or [])
+            excl_tag = f"  ({excl_n} excluded)" if excl_n else ""
+            p_str = _clip(str(m.path), max(10, w - 34 - len(excl_tag)))
+            lines.append(_box_line(f"  {theme.style(f'[{idx}]', theme.dim)} {theme.style(_clip(m.alias, 14), theme.cyan)} [{k_tag} {m_badge}] {p_str}{theme.style(excl_tag, theme.dim)}", w, theme))
 
     lines.extend([
         row("Mode", f"{mode_badge}  ·  Shield: {shield_badge}  ·  .gitignore: {ignore_badge}"),
@@ -301,6 +307,11 @@ def render_mounts(theme: Theme, mounts: list) -> str:
             k_str = ("DIR" if m.kind == "dir" else "FILE").ljust(5)
             m_str = theme.style("RW  ", theme.bright_yellow) if m.mode == "rw" else theme.style("RO  ", theme.bright_green)
             lines.append(f"  {str(idx).ljust(3)} {theme.style(m.alias[:18].ljust(18), theme.cyan)}  {k_str}  {m_str}   {m.path}")
+            excluded = getattr(m, "excluded", []) or []
+            for ex in excluded[:8]:
+                lines.append(f"        {theme.style('└─ unmounted:', theme.dim)} {ex}")
+            if len(excluded) > 8:
+                lines.append(f"        {theme.style(f'└─ ... ({len(excluded)} total unmounted paths)', theme.dim)}")
     lines.extend([sep, ""])
     return "\n".join(lines)
 
@@ -391,7 +402,8 @@ def render_help(theme: Theme) -> str:
             ("allow <file> [ro|rw]", "دسترسی تکی به یک فایل خاص (پیش‌فرض ro یا rw)"),
             ("mounts", "نمایش لیست کامل پوشه‌ها و فایل‌های متصل"),
             ("chmod <alias|n> ro|rw", "تغییر مجوز فقط یک mount خاص"),
-            ("unmount <alias|n>", "جدا کردن یک پوشه یا فایل از سرور"),
+            ("unmount <alias|n> [subpath]", "جدا کردن کل mount یا unmount یک پوشه/فایل داخل آن"),
+            ("include <alias|n> <subpath>", "برگرداندن دسترسی به زیرمسیری که unmount شده بود"),
             ("dir <path|n>", "تغییر پوشه اصلی با مسیر یا شماره از لیست recent"),
             ("recent", "نمایش ۱۰ پوشه اخیر برای جابه‌جایی سریع"),
             ("rw [alias|all] / ro [alias]", "تغییر حالت به Read-Write یا Read-Only"),
@@ -423,7 +435,7 @@ def render_help(theme: Theme) -> str:
             ("exit / quit / q", "خروج کامل، جداکردن خودکار همه mountها و بستن سرور و تانل بدون فرایند پس‌زمینه"),
         ]),
     ]
-    out = ["", sep, f"  {theme.style('CLI Commands (v3.10)', theme.bold, theme.bright_cyan)}"]
+    out = ["", sep, f"  {theme.style('CLI Commands (v3.11)', theme.bold, theme.bright_cyan)}"]
     for header, rows in sections:
         out.append("")
         out.append(f"  {theme.style(header, theme.bold, theme.yellow)}")

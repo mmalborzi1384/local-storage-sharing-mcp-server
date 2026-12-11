@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -259,6 +259,19 @@ class MountEntry:
     path: Path
     kind: str  # "dir" or "file"
     mode: str = "ro"  # "ro" or "rw"
+    excluded: list[str] = field(default_factory=list)
+
+
+def rel_is_excluded(rel: str, excluded) -> bool:
+    """True if a mount-relative POSIX path equals or lives inside an excluded subpath."""
+    clean = (rel or "").replace("\\", "/").strip("/")
+    if not clean or clean == ".":
+        return False
+    for item in excluded or ():
+        ex = str(item).replace("\\", "/").strip("/")
+        if ex and (clean == ex or clean.startswith(ex + "/")):
+            return True
+    return False
 
 
 class MountManager:
@@ -292,16 +305,16 @@ class MountManager:
 
     def list_mounts(self) -> list[MountEntry]:
         with self._lock:
-            return [MountEntry(m.alias, m.path, m.kind, m.mode) for m in self._mounts]
+            return [MountEntry(m.alias, m.path, m.kind, m.mode, list(m.excluded)) for m in self._mounts]
 
     def primary(self) -> MountEntry | None:
         with self._lock:
             for m in self._mounts:
                 if m.kind == "dir":
-                    return MountEntry(m.alias, m.path, m.kind, m.mode)
+                    return MountEntry(m.alias, m.path, m.kind, m.mode, list(m.excluded))
             if self._mounts:
                 m = self._mounts[0]
-                return MountEntry(m.alias, m.path, m.kind, m.mode)
+                return MountEntry(m.alias, m.path, m.kind, m.mode, list(m.excluded))
             return None
 
     def add(self, raw_path: Path, alias: str | None = None, mode: str = "ro") -> MountEntry:
@@ -317,13 +330,13 @@ class MountManager:
                     m.mode = norm_mode
                     if alias:
                         m.alias = self._unique_alias(self._sanitize_alias(alias), exclude_path=resolved)
-                    return MountEntry(m.alias, m.path, m.kind, m.mode)
+                    return MountEntry(m.alias, m.path, m.kind, m.mode, list(m.excluded))
 
             base_alias = self._sanitize_alias(alias or resolved.name)
             unique = self._unique_alias(base_alias)
             entry = MountEntry(alias=unique, path=resolved, kind=kind, mode=norm_mode)
             self._mounts.append(entry)
-            return MountEntry(entry.alias, entry.path, entry.kind, entry.mode)
+            return MountEntry(entry.alias, entry.path, entry.kind, entry.mode, list(entry.excluded))
 
     def set_primary(self, raw_path: Path, mode: str = "ro") -> MountEntry:
         resolved = raw_path.expanduser().resolve()
@@ -335,12 +348,16 @@ class MountManager:
         with self._lock:
             if not self._mounts:
                 return self.add(resolved, mode=norm_mode)
+            kept_excluded: list[str] = []
+            for m in self._mounts:
+                if m.path == resolved:
+                    kept_excluded = list(m.excluded)
             # Replace first mount while keeping other mounts intact
             self._mounts = [m for i, m in enumerate(self._mounts) if i != 0 and m.path != resolved]
             unique = self._unique_alias(self._sanitize_alias(resolved.name))
-            entry = MountEntry(alias=unique, path=resolved, kind=kind, mode=norm_mode)
+            entry = MountEntry(alias=unique, path=resolved, kind=kind, mode=norm_mode, excluded=kept_excluded)
             self._mounts.insert(0, entry)
-            return MountEntry(entry.alias, entry.path, entry.kind, entry.mode)
+            return MountEntry(entry.alias, entry.path, entry.kind, entry.mode, list(entry.excluded))
 
     def remove(self, alias_or_idx: str) -> tuple[bool, str]:
         target = (alias_or_idx or "").strip()
@@ -386,10 +403,96 @@ class MountManager:
                     return True, f"حالت '{m.alias}' روی {norm_mode.upper()} تنظیم شد."
             return False, f"mount با نام '{alias}' پیدا نشد."
 
+    def _find(self, alias_or_idx: str) -> MountEntry | None:
+        target = (alias_or_idx or "").strip()
+        if target.isdigit():
+            idx = int(target) - 1
+            if 0 <= idx < len(self._mounts):
+                return self._mounts[idx]
+            return None
+        for m in self._mounts:
+            if m.alias == target:
+                return m
+        return None
+
+    @staticmethod
+    def _clean_rel(raw: str) -> str:
+        rel = str(raw or "").strip().replace("\\", "/").strip("/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ValueError("مسیر نسبی نمی‌تواند شامل '..' باشد.")
+        return "/".join(parts)
+
+    def exclude(self, alias_or_idx: str, rel_path: str) -> tuple[bool, str]:
+        """Unmount (hide + deny) a subfolder/file inside an existing directory mount."""
+        with self._lock:
+            mount = self._find(alias_or_idx)
+            if mount is None:
+                return False, f"mount با نام '{alias_or_idx}' پیدا نشد."
+            if mount.kind == "file":
+                return False, f"'{mount.alias}' یک فایل تکی است و زیرمسیر ندارد."
+            try:
+                rel = self._clean_rel(rel_path)
+            except ValueError as exc:
+                return False, str(exc)
+            if not rel:
+                return False, "برای جداکردن کل mount از دستور unmount <alias|n> بدون زیرمسیر استفاده کنید."
+            try:
+                target = resolve_safe(mount.path, rel, block_secrets=False)
+            except (ValueError, PermissionError, OSError) as exc:
+                return False, str(exc)
+            if target == mount.path:
+                return False, "ریشه mount قابل exclude نیست."
+            if not target.exists():
+                return False, f"مسیر '{rel}' داخل '{mount.alias}' وجود ندارد."
+            rel_posix = target.relative_to(mount.path).as_posix()
+            if rel_is_excluded(rel_posix, mount.excluded):
+                return False, f"'{rel_posix}' از قبل در '{mount.alias}' unmount شده است."
+            mount.excluded.append(rel_posix)
+            mount.excluded.sort()
+            return True, f"مسیر '{rel_posix}' از mount '{mount.alias}' جدا (unmount) شد."
+
+    def include(self, alias_or_idx: str, rel_path: str) -> tuple[bool, str]:
+        """Restore access to a previously excluded subfolder/file inside a directory mount."""
+        with self._lock:
+            mount = self._find(alias_or_idx)
+            if mount is None:
+                return False, f"mount با نام '{alias_or_idx}' پیدا نشد."
+            if mount.kind == "file":
+                return False, f"'{mount.alias}' یک فایل تکی است و زیرمسیر ندارد."
+            try:
+                rel = self._clean_rel(rel_path)
+            except ValueError as exc:
+                return False, str(exc)
+            if not rel:
+                return False, "استفاده: include <alias|n> <subpath>"
+            try:
+                rel_posix = resolve_safe(mount.path, rel, block_secrets=False).relative_to(mount.path).as_posix()
+            except (ValueError, PermissionError, OSError) as exc:
+                return False, str(exc)
+            removed = [e for e in mount.excluded if e == rel_posix or e.startswith(rel_posix + "/")]
+            if not removed:
+                return False, f"'{rel_posix}' در لیست unmount شده‌های '{mount.alias}' نیست."
+            mount.excluded = [e for e in mount.excluded if e not in removed]
+            return True, f"دسترسی به '{rel_posix}' در mount '{mount.alias}' برگردانده شد."
+
+    def _assert_visible(self, mount: MountEntry, target: Path) -> None:
+        if not mount.excluded or target is None or target == mount.path:
+            return
+        try:
+            rel = target.relative_to(mount.path).as_posix()
+        except ValueError:
+            return
+        if rel_is_excluded(rel, mount.excluded):
+            raise PermissionError(
+                f"'{rel}' is unmounted (excluded) from '{mount.alias}'. "
+                f"Run 'include {mount.alias} {rel}' in CLI to restore access."
+            )
+
     def to_profile_dicts(self) -> list[dict]:
         with self._lock:
             return [
-                {"alias": m.alias, "path": str(m.path), "mode": m.mode}
+                {"alias": m.alias, "path": str(m.path), "mode": m.mode, "excluded": list(m.excluded)}
                 for m in self._mounts
             ]
 
@@ -405,6 +508,24 @@ class MountManager:
                     self.add(raw_path, alias=alias, mode=mode)
                 except OSError as exc:
                     warnings.append(f"{raw_path}: {exc}")
+                    continue
+                stored = None
+                for m in self._mounts:
+                    if m.path == raw_path.expanduser().resolve():
+                        stored = m
+                        break
+                if stored is None:
+                    continue
+                excluded_raw = item.get("excluded")
+                if isinstance(excluded_raw, list):
+                    for raw in excluded_raw:
+                        try:
+                            rel = self._clean_rel(str(raw))
+                        except ValueError:
+                            continue
+                        if rel and not rel_is_excluded(rel, stored.excluded):
+                            stored.excluded.append(rel)
+                    stored.excluded.sort()
         return warnings
 
     def resolve(self, rel_path: str = ".", *, block_secrets: bool = True) -> tuple[MountEntry | None, Path | None]:
@@ -429,6 +550,7 @@ class MountManager:
                 if m.kind == "dir" and abs_candidate.is_relative_to(m.path):
                     rel_sub = abs_candidate.relative_to(m.path).as_posix()
                     target = resolve_safe(m.path, rel_sub, block_secrets=block_secrets)
+                    self._assert_visible(m, target)
                     return m, target
 
         stripped = cleaned.lstrip("/")
@@ -446,12 +568,14 @@ class MountManager:
                     # Explicitly mounted single files bypass Secret Shield because user explicitly shared them
                     return m, m.path
                 target = resolve_safe(m.path, rest or ".", block_secrets=block_secrets)
+                self._assert_visible(m, target)
                 return m, target
 
         # Single-mount or default fallback to first directory mount
         for m in mounts:
             if m.kind == "dir":
                 target = resolve_safe(m.path, stripped, block_secrets=block_secrets)
+                self._assert_visible(m, target)
                 return m, target
 
         # If only single-file mounts exist, check if stripped matches filename
@@ -1117,6 +1241,7 @@ def build_directory_tree(
     respect_gitignore: bool = True,
     block_secrets: bool = True,
     label_prefix: str = "",
+    excluded: list[str] | None = None,
 ) -> str:
     resolved_root = root.resolve()
     depth_limit = max(1, min(int(max_depth), 8))
@@ -1147,6 +1272,8 @@ def build_directory_tree(
                 continue
             rel = resolved_entry.relative_to(resolved_root).as_posix()
             is_dir = resolved_entry.is_dir()
+            if rel_is_excluded(rel, excluded):
+                continue
             if gitignore_matcher.is_ignored(resolved_root, rel, is_dir, respect_gitignore):
                 continue
             if block_secrets and is_secret_path(rel):
@@ -1185,6 +1312,7 @@ def grep_in_workspace(
     respect_gitignore: bool = True,
     block_secrets: bool = True,
     rel_prefix: str = "",
+    excluded: list[str] | None = None,
 ) -> str:
     if not query:
         return "Error: Search query cannot be empty."
@@ -1256,6 +1384,8 @@ def grep_in_workspace(
             if not rdp.is_relative_to(resolved_root):
                 continue
             rel_d = rdp.relative_to(resolved_root).as_posix()
+            if rel_is_excluded(rel_d, excluded):
+                continue
             if gitignore_matcher.is_ignored(resolved_root, rel_d, True, respect_gitignore):
                 continue
             if block_secrets and is_secret_path(rel_d):
@@ -1272,6 +1402,8 @@ def grep_in_workspace(
             if not rfp.is_relative_to(resolved_root):
                 continue
             rel = rfp.relative_to(resolved_root).as_posix()
+            if rel_is_excluded(rel, excluded):
+                continue
             if gitignore_matcher.is_ignored(resolved_root, rel, False, respect_gitignore):
                 continue
             if block_secrets and is_secret_path(rel):

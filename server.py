@@ -46,7 +46,7 @@ from starlette.applications import Starlette
 import fs_ops
 import ui
 
-VERSION = "3.10"
+VERSION = "3.11"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 NGROK_CONFIG_PATH = BASE_DIR / ".ngrok.yml"
@@ -709,6 +709,8 @@ def get_workspace_info() -> str:
                 if not resolved.is_relative_to(m.path):
                     continue
                 rel = resolved.relative_to(m.path).as_posix()
+                if fs_ops.rel_is_excluded(rel, m.excluded):
+                    continue
                 if fs_ops.gitignore_matcher.is_ignored(m.path, rel, resolved.is_dir(), respect_gitignore):
                     continue
                 if block_secrets and fs_ops.is_secret_path(rel):
@@ -716,12 +718,14 @@ def get_workspace_info() -> str:
                 count += 1
             mode = "read-write" if _is_mount_writable(m) else "read-only"
             is_git = (m.path / ".git").exists()
+            excl_note = f" | Unmounted paths: {len(m.excluded)}" if m.excluded else ""
             return (
                 f"Shared folder: {m.path.name} | Mode: {mode} | Top-level items: {count} | "
                 f"Secret Shield: {'on' if block_secrets else 'off'} | "
                 f".gitignore filter: {'on' if respect_gitignore else 'off'} | "
                 f"Git repo: {'yes' if is_git else 'no'} | "
                 f"Agent Bridge: {'on' if b_info['enabled'] else 'off'} ({b_info['count']} msgs)"
+                f"{excl_note}"
             )
 
         lines = [
@@ -732,7 +736,8 @@ def get_workspace_info() -> str:
         ]
         for m in mounts:
             m_mode = "read-write" if _is_mount_writable(m) else "read-only"
-            lines.append(f"- {m.alias}/ [{m.kind}, {m_mode}] -> {m.path.name}")
+            excl_note = f" ({len(m.excluded)} excluded)" if m.excluded else ""
+            lines.append(f"- {m.alias}/ [{m.kind}, {m_mode}] -> {m.path.name}{excl_note}")
         return "\n".join(lines)
     except (ValueError, PermissionError, OSError) as exc:
         return f"Error: {exc}"
@@ -789,6 +794,8 @@ def list_files(subpath: str = ".", recursive: bool = False, max_entries: int = M
                         if not rdp.is_relative_to(m.path):
                             continue
                         rel = rdp.relative_to(m.path).as_posix()
+                        if fs_ops.rel_is_excluded(rel, m.excluded):
+                            continue
                         if fs_ops.gitignore_matcher.is_ignored(m.path, rel, True, respect_gitignore):
                             continue
                         if block_secrets and fs_ops.is_secret_path(rel):
@@ -809,6 +816,8 @@ def list_files(subpath: str = ".", recursive: bool = False, max_entries: int = M
                         if not rfp.is_relative_to(m.path):
                             continue
                         rel = rfp.relative_to(m.path).as_posix()
+                        if fs_ops.rel_is_excluded(rel, m.excluded):
+                            continue
                         if fs_ops.gitignore_matcher.is_ignored(m.path, rel, False, respect_gitignore):
                             continue
                         if block_secrets and fs_ops.is_secret_path(rel):
@@ -847,6 +856,8 @@ def list_files(subpath: str = ".", recursive: bool = False, max_entries: int = M
                     if not rdp.is_relative_to(mount.path):
                         continue
                     rel = rdp.relative_to(mount.path).as_posix()
+                    if fs_ops.rel_is_excluded(rel, mount.excluded):
+                        continue
                     if fs_ops.gitignore_matcher.is_ignored(mount.path, rel, True, respect_gitignore):
                         continue
                     if block_secrets and fs_ops.is_secret_path(rel):
@@ -867,6 +878,8 @@ def list_files(subpath: str = ".", recursive: bool = False, max_entries: int = M
                     if not rfp.is_relative_to(mount.path):
                         continue
                     rel = rfp.relative_to(mount.path).as_posix()
+                    if fs_ops.rel_is_excluded(rel, mount.excluded):
+                        continue
                     if fs_ops.gitignore_matcher.is_ignored(mount.path, rel, False, respect_gitignore):
                         continue
                     if block_secrets and fs_ops.is_secret_path(rel):
@@ -890,6 +903,8 @@ def list_files(subpath: str = ".", recursive: bool = False, max_entries: int = M
                     continue
                 rel = resolved.relative_to(mount.path).as_posix()
                 is_dir = resolved.is_dir()
+                if fs_ops.rel_is_excluded(rel, mount.excluded):
+                    continue
                 if fs_ops.gitignore_matcher.is_ignored(mount.path, rel, is_dir, respect_gitignore):
                     continue
                 if block_secrets and fs_ops.is_secret_path(rel):
@@ -939,6 +954,7 @@ def get_directory_tree(subpath: str = ".", max_depth: int = 3, max_entries: int 
                             respect_gitignore=respect_gitignore,
                             block_secrets=block_secrets,
                             label_prefix=f"{m.alias} [{mode_tag}]",
+                            excluded=m.excluded,
                         )
                     )
             return "\n\n".join(sections)
@@ -957,6 +973,7 @@ def get_directory_tree(subpath: str = ".", max_depth: int = 3, max_entries: int 
             respect_gitignore=respect_gitignore,
             block_secrets=block_secrets,
             label_prefix=prefix,
+            excluded=mount.excluded,
         )
     except (ValueError, PermissionError, OSError) as exc:
         return f"Error: {exc}"
@@ -997,6 +1014,8 @@ def search_files(pattern: str = "*") -> str:
                     continue
                 rel = rp.relative_to(m.path).as_posix()
                 if rel in ("", "."):
+                    continue
+                if fs_ops.rel_is_excluded(rel, m.excluded):
                     continue
                 if fs_ops.gitignore_matcher.is_ignored(m.path, rel, rp.is_dir(), respect_gitignore):
                     continue
@@ -1043,6 +1062,7 @@ def grep_search(
                 respect_gitignore=respect_gitignore,
                 block_secrets=False if m.kind == "file" else block_secrets,
                 rel_prefix=prefix,
+                excluded=m.excluded,
             )
             if res.startswith("Error:"):
                 return res
@@ -1664,6 +1684,8 @@ def search(query: str) -> str:
                     if not rdp.is_relative_to(m.path):
                         continue
                     rel_d = rdp.relative_to(m.path).as_posix()
+                    if fs_ops.rel_is_excluded(rel_d, m.excluded):
+                        continue
                     if fs_ops.gitignore_matcher.is_ignored(m.path, rel_d, True, respect_gitignore):
                         continue
                     if block_secrets and fs_ops.is_secret_path(rel_d):
@@ -1680,6 +1702,8 @@ def search(query: str) -> str:
                     if not rfp.is_relative_to(m.path):
                         continue
                     rel = rfp.relative_to(m.path).as_posix()
+                    if fs_ops.rel_is_excluded(rel, m.excluded):
+                        continue
                     if fs_ops.gitignore_matcher.is_ignored(m.path, rel, False, respect_gitignore):
                         continue
                     if block_secrets and fs_ops.is_secret_path(rel):
@@ -2350,7 +2374,7 @@ def main():
     _print_dashboard(full_url, local_url, tunnel_label, _is_tunnel_alive())
 
     cli_commands = [
-        "mount", "allow", "unmount", "mounts", "chmod",
+        "mount", "allow", "unmount", "mounts", "chmod", "include", "restore",
         "dir", "recent", "rw", "ro", "pause", "resume",
         "bridge", "chat", "local-config", "profile", "autostop", "secrets", "ignore",
         "history", "undo", "stats", "logs", "quiet",
@@ -2411,13 +2435,25 @@ def main():
                 _add_mount_from_spec(m_path, alias=m_alias, mode=m_mode, cfg=cfg)
         elif verb == "unmount":
             if not arg:
-                print(ui.step_info(theme, "استفاده: unmount <alias|شماره>"))
+                print(ui.step_info(theme, "استفاده: unmount <alias|شماره> [subpath]"))
             else:
-                ok_rm, msg_rm = mount_manager.remove(arg)
-                primary = mount_manager.primary()
-                with state_lock:
-                    state["root"] = primary.path if primary else None
-                print(ui.step_ok(theme, msg_rm) if ok_rm else ui.step_warn(theme, msg_rm))
+                u_parts = arg.split(maxsplit=1)
+                if len(u_parts) == 2:
+                    ok_rm, msg_rm = mount_manager.exclude(u_parts[0], u_parts[1])
+                    print(ui.step_ok(theme, msg_rm) if ok_rm else ui.step_warn(theme, msg_rm))
+                else:
+                    ok_rm, msg_rm = mount_manager.remove(arg)
+                    primary = mount_manager.primary()
+                    with state_lock:
+                        state["root"] = primary.path if primary else None
+                    print(ui.step_ok(theme, msg_rm) if ok_rm else ui.step_warn(theme, msg_rm))
+        elif verb in ("include", "restore"):
+            i_parts = arg.split(maxsplit=1)
+            if len(i_parts) != 2:
+                print(ui.step_info(theme, "استفاده: include <alias|شماره> <subpath>"))
+            else:
+                ok_inc, msg_inc = mount_manager.include(i_parts[0], i_parts[1])
+                print(ui.step_ok(theme, msg_inc) if ok_inc else ui.step_warn(theme, msg_inc))
         elif verb == "chmod":
             c_parts = arg.split()
             if len(c_parts) != 2 or c_parts[1].lower() not in ("ro", "rw"):

@@ -1,6 +1,6 @@
 # AGENTS.md — Project Guide & Engineering Rules
 
-This file is the canonical onboarding guide for AI coding agents working on **Local Storage Sharing MCP Server** (currently **v3.10**).
+This file is the canonical onboarding guide for AI coding agents working on **Local Storage Sharing MCP Server** (currently **v3.11**).
 
 ---
 
@@ -17,13 +17,13 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
 | File | Responsibility |
 | :--- | :--- |
 | `server.py` | Entrypoint, CLI parser & interactive REPL, dual `MCPServer` Starlette ASGI app (`/mcp/<secret>` with 22 remote tools + `/local` with 4 local-agent tools), `MCPHttpMiddleware` (CORS, `OPTIONS 204`, `GET 405`, strict-localhost guard on `/local`, `5MB` body cap, `pause` `503`), `tunnel_supervisor` auto-reconnect, `unmount_all_mounts` on every exit path, `termios` restore, `PR_SET_PDEATHSIG` cleanup. |
-| `fs_ops.py` | `MountManager` (multi-folder + single-file `ro`/`rw`), `resolve_safe` (symlink/traversal guard), `is_secret_path` (Secret Shield), `GitIgnoreMatcher`, `AgentBridge` (RAM-only + `threading.Condition` long-poll), `parse_chat_transcript` (`.jsonl`/`.json`/`.md`), `ChangeHistory` (in-memory undo stack), `build_directory_tree`, `grep_in_workspace`, `run_git_info`, `build_compact_git_context`. |
+| `fs_ops.py` | `MountManager` (multi-folder + single-file `ro`/`rw`, per-mount `excluded` subpaths via `exclude`/`include`), `resolve_safe` (symlink/traversal guard), `rel_is_excluded`, `is_secret_path` (Secret Shield), `GitIgnoreMatcher`, `AgentBridge` (RAM-only + `threading.Condition` long-poll), `parse_chat_transcript` (`.jsonl`/`.json`/`.md`), `ChangeHistory` (in-memory undo stack), `build_directory_tree`, `grep_in_workspace`, `run_git_info`, `build_compact_git_context`. |
 | `doc_reader.py` | Document text extraction & visual rendering: `.pdf` (`pdftotext` + `pypdf` fallback), `.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub` (pure Python `zipfile` + XML/HTML), `.rtf` (pure Python + `soffice` fallback), legacy `.doc`/`.xls`/`.ppt` (`soffice`), plus `view_file_visually` (`pdftoppm` / embedded images -> MCP `ImageContent` with **zero OCR/Tesseract**). |
 | `ui.py` | Zero-dependency ANSI/Unicode terminal UI: width-aware rounded dashboard (`render_dashboard`) with live `Mounts` indicator, banner, mounts, bridge, help, stats, logs, history, recent folders, mount-count prompt badge, `ConsoleManager` (non-clobbering live event logger), `readline` completion & history, clipboard helper. |
 | `run.sh` | Launcher script (`lss-mcp` alias target): strips system proxy env vars and `exec`s `.venv/bin/python server.py "$@"`. |
 | `install.sh` | Linux / WSL2 installer: creates `.venv`, installs `requirements.txt`, downloads `ngrok` into `bin/ngrok` if missing. |
 | `requirements.txt` | Python dependencies (`mcp>=2.3.0`, `uvicorn>=0.30.0`, `pypdf>=5.0.0`). |
-| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (31 tests covering MCP protocol, CORS, `/local` security, multi-mount, Secret Shield, `.gitignore`, undo, bridge, auto-unmount on exit, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
+| `test_server.py` | End-to-end `unittest` suite using Starlette `TestClient` (33 tests covering MCP protocol, CORS, `/local` security, multi-mount, nested unmount/exclude, Secret Shield, `.gitignore`, undo, bridge, auto-unmount on exit, document parsing, `view_file` `ImageContent`, UI, config/ngrok helpers). |
 
 ---
 
@@ -54,6 +54,9 @@ A lightweight, manual-start **Streamable-HTTP MCP server** on Linux / WSL2 that 
 9. **Syncing to the Public GitHub Repo:**
    - Public repo path: `/home/coding/Codes/Projects/local-storage-sharing-mcp-server` (`origin main`).
    - Only copy public files (`server.py`, `fs_ops.py`, `doc_reader.py`, `ui.py`, `run.sh`, `install.sh`, `requirements.txt`, `README.md`, `AGENTS.md`, `test_server.py`, `.gitignore`). Verify `git status` before committing so no secret or local runtime file ever enters git.
+10. **Nested Unmount (`unmount <alias|n> <subpath>`) Must Stay Consistent:**
+    - Per-mount `excluded` paths are enforced in `MountManager.resolve` (via `_assert_visible`) **and** pruned in every directory walker: `list_files`, `get_directory_tree`, `search_files`, `grep_search`, and `search`.
+    - Never hide an excluded path in listings only, or block it only in `resolve`; a path is either fully inaccessible (read/write/list/search/tree) or not excluded at all. Keep `to_profile_dicts`/`load_profile_dicts` round-tripping `excluded`.
 
 ---
 

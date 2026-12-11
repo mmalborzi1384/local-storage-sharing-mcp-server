@@ -1,10 +1,10 @@
-# Local Storage Sharing MCP Server v3.10
+# Local Storage Sharing MCP Server v3.11
 
 سرور MCP امن، سریع و دوطرفه برای اشتراک‌گذاری **چند پوشه و فایل هم‌زمان** با هوش مصنوعی‌های آنلاین (**ChatGPT**، **Claude**، **Gemini**) و **ارتباط مستقیم با ایجنت کدنویسی محلی** بدون ساخت هیچ فایل اضافه‌ای روی دیسک.
 
 ---
 
-## ویژگی‌های کلیدی (v3.10)
+## ویژگی‌های کلیدی (v3.11)
 
 - **خواندن و مشاهده بصری فایل‌ها و اسناد (بدون نیاز به OCR / Tesseract):**
   - **استخراج متن (`read_file`، `read_multiple_files`، `fetch`، `grep_search`، `search`):** پشتیبانی از **PDF** (`.pdf`)، **Word** (`.docx`/`.doc`)، **Excel** (`.xlsx`/`.xls`)، **PowerPoint** (`.pptx`/`.ppt`)، **LibreOffice** (`.odt`/`.ods`/`.odp`)، **RTF** (`.rtf`) و **EPUB** (`.epub`) در کنار تمام فایل‌های متنی و کد UTF-8.
@@ -16,6 +16,9 @@
   - **ذخیره فقط در RAM (In-Memory):** هیچ فایل اضافه‌ای در پوشه پروژه یا ایجنت ساخته نمی‌شود و با بستن `lss-mcp` همه‌چیز پاک می‌شود (در صورت نیاز می‌توانید با `bridge export` خروجی `.md` بگیرید).
 - **اشتراک‌گذاری هم‌زمان چند پوشه و فایل تکی (`Multi-Mount` + `ro`/`rw` مجزا):**
   - `mount`، `allow`، `chmod`، `unmount` یا `--ro-file` / `--rw-file`.
+- **Unmount زیرمسیر داخل یک mount (v3.11):**
+  - `unmount <alias|n> <subpath>` یک پوشه یا فایل داخل mount را از دسترس همه ابزارها خارج می‌کند: خواندن/نوشتن/ویرایش، `list_files`، `get_directory_tree`، `search_files`، `grep_search` و `search`.
+  - `include <alias|n> <subpath>` دسترسی را برمی‌گرداند؛ تعداد مسیرهای جدا‌شده در `mounts` و داشبورد با `N excluded` نشان داده می‌شود.
 - **خواندن تمیز تاریخچه چت (`read_agent_chat` و `read_chat_log`):**
   - فایل‌های `.jsonl` (Antigravity، Claude Code، OpenAI) و `.json`/`.md` را به مکالمه تمیز `USER` / `ASSISTANT` + نام ابزارها (و در صورت نیاز خروجی ابزارها) تبدیل می‌کند.
 - **پروفایل‌ها (`profile`)، خاموشی خودکار (`autostop`)، `Secret Shield`، `.gitignore`، `undo`، `pause` و `quiet on|off`.**
@@ -87,7 +90,8 @@ lss-mcp --quick /path/to/project
 ### دستورات کلیدی داخل CLI (`lss-mcp [RO] [1 mount] ❯` — تعداد mountهای فعال همیشه در prompt و داشبورد دیده می‌شود)
 - `bridge [full | on | off | send <msg> | export [path] | clear]`
 - `chat [<path> | off]` / `local-config`
-- `mount <path> [as <name>] [ro|rw]` / `allow <file> [ro|rw]` / `mounts` / `chmod <alias|n> ro|rw` / `unmount`
+- `mount <path> [as <name>] [ro|rw]` / `allow <file> [ro|rw]` / `mounts` / `chmod <alias|n> ro|rw`
+- `unmount <alias|n> [subpath]` / `include <alias|n> <subpath>`
 - `profile list|save <name>|load <name>|delete <name>` / `autostop <minutes|off>`
 - `quiet on|off` / `rw` / `ro` / `pause` / `resume` / `secrets on|off` / `ignore on|off`
 - `history` / `undo` / `stats` / `logs` / `copy` / `test` / `status` / `help` / `exit`
